@@ -1,0 +1,77 @@
+<p align="center">
+  <img src="logo.png" width="72" alt="Battery Orchestrator">
+</p>
+
+<h1 align="center">Battery Orchestrator — documentación</h1>
+
+<p align="center">
+  <a href="#qué-hace">Qué hace</a> ·
+  <a href="#primeros-pasos">Primeros pasos</a> ·
+  <a href="#las-pestañas">Las pestañas</a> ·
+  <a href="#salud-de-batería-cómo-se-calcula">Salud de batería</a> ·
+  <a href="#notas-de-seguridad">Notas de seguridad</a>
+</p>
+
+---
+
+## Qué hace
+
+Cada ciclo (configurable, por defecto cada 60s):
+
+1. Calcula el precio de la luz de las próximas horas — tarifa fija
+   (<img alt="valle" src="https://img.shields.io/badge/-valle-34d399?style=flat-square">
+   <img alt="llano" src="https://img.shields.io/badge/-llano-fbbf24?style=flat-square">
+   <img alt="punta" src="https://img.shields.io/badge/-punta-fb7185?style=flat-square">)
+   o PVPC dinámico vía sensor de HA, donde los tramos se calculan solos por terciles de precio del día.
+2. Suma la previsión solar de todos los paneles/arrays que declares, corrigiendo la hora actual con la generación real medida si tienes un sensor configurado.
+3. Calcula el consumo previsto de la casa a partir del histórico real (media por hora del día de los últimos N días).
+4. Decide si conviene cargar o descargar, con esta prioridad:
+   - Cargar siempre que haya excedente solar.
+   - Cargar en valle lo justo para cubrir la punta más próxima.
+   - Si con eso no basta (la previsión de punta futura supera lo que cabría cargar en valle), cargar también en llano — "carga de emergencia" — en vez de arriesgarse a quedarse corto.
+   - Descargar en punta primero; en llano solo con el excedente que sobre una vez reservado lo necesario para toda la punta futura del día.
+5. Reparte la potencia de carga entre tus baterías proporcional a su capacidad real declarada (una batería llena recibe 0W, el resto se reparte lo que sobra). La descarga NO se reparte — cada batería se autogestiona — pero sí se fija el límite de potencia de descarga de cada una: el máximo que declaraste, salvo que esté llena y siga habiendo excedente solar, en cuyo caso se pone a 0W para que no se autodescargue sin necesidad.
+6. Aplica la decisión a Home Assistant (o solo la registra, en modo simulación) y actualiza el histórico del día y las observaciones de salud de cada batería.
+
+Nada de esto usa programación lineal ni aprendizaje automático: es código
+que puedes leer de arriba a abajo, y cada hora del plan lleva su motivo en
+texto plano.
+
+## Primeros pasos
+
+1. Instala el add-on y ábrelo (aparece en el panel lateral gracias a Ingress).
+2. **Empieza en modo simulación** (activado por defecto en "General" → pestaña "Configuración"): en la pestaña "Estado actual" verás exactamente lo que HARÍA, sin tocar nada real.
+3. En "Configuración → Baterías", da de alta cada una: nombre, capacidad real en Wh, el sensor de su SOC (%), el switch de carga y el de descarga, la potencia máxima de carga/descarga y el SOC mínimo/máximo que quieras respetar. Si tu batería expone entidades `number` para limitar la potencia de carga/descarga, decláralas también (opcional pero recomendado — si no las declaras, la app solo enciende/apaga el switch sin poder repartir potencia con precisión). El "sensor de descarga" (opcional) es un sensor de potencia que solo salga positivo cuando la batería está aportando energía a la casa (p. ej. `..._load_from_battery`); se usa para el cálculo de consumo real y para estimar la salud.
+4. Configura la tarifa en "Configuración → Tarifa eléctrica": fija (introduce tus precios punta/llano/valle y horarios) o PVPC (indica tu sensor de HA — los tramos se calculan solos por terciles de precio del día).
+5. Añade tus paneles solares en "Configuración → Previsión solar": por sensor de HA que ya publique previsión, o directamente por la API de Forecast.Solar (necesitas lat/lon/inclinación/azimut/kWp de tu instalación; la API key es opcional, vacío = plan gratuito). Si tienes un sensor de generación solar instantánea, decláralo también — corrige la hora actual del plan con el dato real en vez de depender solo de la previsión.
+6. Consumo real de la casa, en "Configuración → Consumo de la casa": indica un sensor que **ya reste la carga AC de las baterías** (por ejemplo un "consumo instantáneo" de tu instalación) — **no** un medidor de red en bruto que sí la incluya. La app le suma sola, hora a hora, la producción solar y la descarga de cada batería (los sensores del paso 3) para reconstruir el consumo real completo, sea cual sea la fuente que lo esté cubriendo en cada momento. No hace falta ningún sensor con signo ni de carga: los términos de carga se cancelan matemáticamente al partir de un sensor que ya los resta.
+7. Si tienes potencia contratada, indícala en "Configuración → Seguridad y límites" para que nunca la supere al cargar desde red (la carga con excedente solar no cuenta, no tira de la red).
+8. Pulsa "Ejecutar ciclo ahora" en "Estado actual" y revisa el plan del día y la gráfica de SOC en la pestaña "Previsión".
+9. Cuando confíes en las decisiones, desactiva el modo simulación.
+
+## Las pestañas
+
+- **Estado actual** — resumen del ciclo más reciente: SOC agregado, tramo tarifario, precio, solar y consumo ahora mismo, y si se está cargando/descargando. Debajo, el log de lo que hizo la última ejecución.
+- **Previsión** — gráfica del SOC agregado de todas tus baterías a lo largo del día (con las franjas de tarifa de fondo y una línea marcando "ahora"), y la tabla "Plan del día" completa: de 00:00 a 00:00, combinando lo que ya pasó hoy (histórico real) con lo previsto desde ahora.
+- **Salud de batería** — ver más abajo.
+- **Configuración** — todo lo que declaras tú: baterías, tarifa, solar, consumo, límites y ajustes generales.
+
+## Salud de batería: cómo se calcula
+
+Dos métricas distintas, con orígenes distintos:
+
+- **Salud estimada (capacidad real vs. declarada)** — la que se muestra en grande en cada tarjeta. Cada vez que una batería completa un tramo de carga o descarga de al menos un 8% de SOC de un tirón, la app mide cuánta energía ha hecho falta para ese movimiento: `capacidad real = energía movida / (Δ SOC % / 100)`. Se guarda la mediana de las últimas observaciones fiables, y la salud es esa capacidad real dividida por la que declaraste al dar de alta la batería. Hace falta al menos una observación así de grande para que aparezca — si tu batería solo hace movimientos pequeños, verás un aviso en vez de un número inventado.
+- **Ciclos equivalentes** — cuenta de por vida (nunca caduca) de toda la energía cargada + descargada, dividida entre el doble de la capacidad declarada. Es una medida de cuánto trabajo ha hecho la batería, no de cuánta capacidad le queda; se muestra como dato de contexto junto a la salud.
+
+Ninguna de las dos es una medición del BMS — no hay forma de saber el
+estado real de las celdas sin uno. Son estimaciones honestas: se explica
+de dónde sale cada número y con qué margen de confianza (el número de
+observaciones), nada de caja negra.
+
+## Notas de seguridad
+
+- Una batería con el sensor de SOC caído se omite ese ciclo entero (no se inventa un valor), y aparece listada como omitida en "Estado actual".
+- Si una batería llega a su SOC máximo configurado y sigue habiendo excedente solar, su límite de descarga se pone a 0W para que no se autodescargue sin necesidad.
+- El objetivo de carga respeta el SOC máximo real que hayas configurado por batería (si pones un tope por debajo del 100% para alargar su vida útil, la reserva de energía para la punta lo tiene en cuenta y no intenta superarlo).
+- La potencia contratada solo limita la carga desde red (la carga con excedente solar no cuenta, no tira de la red).
+- La previsión de consumo/solar por histórico reintenta sola con ventanas más cortas si tu Home Assistant conserva menos días de los que pides (por defecto el `recorder` solo guarda 10).
