@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Orchestrator — TP-Link</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%2724%27%20y2%3D%2724%27%20gradientUnits%3D%27userSpaceOnUse%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%238b5cf6%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%2322d3ee%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20width%3D%2724%27%20height%3D%2724%27%20rx%3D%276%27%20fill%3D%27url%28%23g%29%27%2F%3E%3Cpath%20d%3D%27M12%205a7%207%200%200%200-4.95%2011.95l1.41-1.41a5%205%200%201%201%207.08%200l1.41%201.41A7%207%200%200%200%2012%205Zm0%204a3%203%200%200%200-2.12%205.12l1.41-1.41a1%201%200%201%201%201.42%200l1.41%201.41A3%203%200%200%200%2012%209Z%27%20fill%3D%27%230b0a16%27%2F%3E%3C%2Fsvg%3E">
+<style>
+  /* Mismo lenguaje visual que el resto de Home Orchestrator (ver
+     app/tuya_templates/index.html, plugin mas parecido en papel: puente
+     de ingesta sin logica de decision propia). Icono de marca: ondas
+     WiFi, para diferenciar del resto sin romper la identidad
+     compartida. */
+  :root {
+    color-scheme: dark light;
+    --bg: #0b0a16; --bg-alt: #131226; --card: #14132a; --text: #eae8f7; --muted: #8b87ab;
+    --border: #2a2850; --accent: #8b5cf6; --accent-2: #22d3ee; --accent-soft: #8b5cf626; --accent-ink: #0b0a16;
+    --glow: 0 0 0 1px #8b5cf64d, 0 0 24px -6px #8b5cf673;
+    --green: #34d399; --amber: #fbbf24; --red: #fb7185;
+    --green-soft: #34d39920; --amber-soft: #fbbf2420; --red-soft: #fb718520;
+    --radius: 12px; --shadow: 0 1px 2px rgba(0,0,0,.3), 0 8px 28px -8px rgba(139,92,246,.18);
+    --glass-bg: rgba(20, 19, 42, .48); --glass-border: rgba(255, 255, 255, .1);
+    --glass-blur: blur(22px) saturate(170%); --glass-blur-soft: blur(14px) saturate(150%);
+    --font-display: -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    --font-body: -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f2f1fa; --bg-alt:#e7e5f6; --card:#ffffff; --text:#1c1a2e; --muted:#68648c;
+      --border:#dcd9f2; --accent:#7c3aed; --accent-2:#0891b2; --accent-soft:#7c3aed15; --accent-ink:#ffffff;
+      --glow: 0 0 0 1px #7c3aed33, 0 0 20px -8px #7c3aed4d;
+      --green:#159a67; --amber:#b3790a; --red:#e0475f;
+      --green-soft:#159a6715; --amber-soft:#b3790a15; --red-soft:#e0475f15;
+      --glass-bg: rgba(255, 255, 255, .52); --glass-border: rgba(255, 255, 255, .75); }
+  }
+  :root[data-theme="light"] { --bg:#f2f1fa; --bg-alt:#e7e5f6; --card:#ffffff; --text:#1c1a2e; --muted:#68648c;
+    --border:#dcd9f2; --accent:#7c3aed; --accent-2:#0891b2; --accent-soft:#7c3aed15; --accent-ink:#ffffff;
+    --glow: 0 0 0 1px #7c3aed33, 0 0 20px -8px #7c3aed4d;
+    --green:#159a67; --amber:#b3790a; --red:#e0475f;
+    --green-soft:#159a6715; --amber-soft:#b3790a15; --red-soft:#e0475f15;
+    --glass-bg: rgba(255, 255, 255, .52); --glass-border: rgba(255, 255, 255, .75); }
+  :root[data-theme="dark"] { --bg: #0b0a16; --bg-alt: #131226; --card: #14132a; --text: #eae8f7; --muted: #8b87ab;
+    --border: #2a2850; --accent: #8b5cf6; --accent-2: #22d3ee; --accent-soft: #8b5cf626; --accent-ink: #0b0a16;
+    --glow: 0 0 0 1px #8b5cf64d, 0 0 24px -6px #8b5cf673;
+    --green: #34d399; --amber: #fbbf24; --red: #fb7185;
+    --green-soft: #34d39920; --amber-soft: #fbbf2420; --red-soft: #fb718520;
+    --glass-bg: rgba(20, 19, 42, .48); --glass-border: rgba(255, 255, 255, .1); }
+  * { box-sizing: border-box; }
+  html, body { overflow-x: hidden; }
+  body {
+    font-family: var(--font-body);
+    background: linear-gradient(var(--bg-alt) 1px, transparent 1px) 0 0 / 100% 34px,
+      linear-gradient(90deg, var(--bg-alt) 1px, transparent 1px) 0 0 / 34px 100%, var(--bg);
+    background-attachment: fixed; color: var(--text);
+    max-width: 1080px; margin: 0 auto; padding: 28px 20px 90px; line-height: 1.5;
+  }
+  a { color: var(--accent); }
+  code { font-family: var(--font-mono); background: var(--accent-soft); color: var(--accent); padding: 1px 5px; border-radius: 4px; font-size: .85em; }
+  .topbar { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 22px; padding-bottom: 20px; border-bottom: 1px solid var(--border); gap: 12px; flex-wrap: wrap; }
+  .topbar h1 { font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; margin: 0; }
+  .brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: var(--accent-ink); box-shadow: var(--glow); margin-right: 10px; vertical-align: middle; position: relative; top: -2px; }
+  .eyebrow { font-family: var(--font-mono); text-transform: uppercase; letter-spacing: .12em; font-size: .68rem; font-weight: 600; color: var(--accent-2); margin: 0 0 6px; }
+  .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 6px; max-width: 56ch; }
+  .plugin-switch { display: inline-flex; gap: 3px; padding: 3px; border-radius: 24px; background: var(--glass-bg); border: 1px solid var(--glass-border); }
+  .plugin-switch a { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 20px; font-size: 0.78rem; font-weight: 700; font-family: var(--font-mono); text-decoration: none; color: var(--muted); }
+  .plugin-switch a.current { background: var(--accent); color: var(--accent-ink); box-shadow: var(--glow); }
+  .card { background: var(--glass-bg); border: 1px solid var(--glass-border); border-radius: var(--radius); backdrop-filter: var(--glass-blur); box-shadow: var(--shadow); padding: 22px 24px; margin-bottom: 16px; position: relative; overflow: hidden; }
+  .card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--accent) 30%, var(--accent-2) 70%, transparent); opacity: .55; }
+  .card h2 { font-family: var(--font-display); font-size: .95rem; font-weight: 700; margin: 0 0 16px; display: flex; align-items: center; gap: 8px; }
+  .card h2 .hint { font-weight: 400; color: var(--muted); font-size: 0.78rem; margin-left: auto; font-family: var(--font-body); }
+  .help { font-size: 0.78rem; color: var(--muted); margin-top: 5px; }
+  label { font-size: 0.76rem; font-weight: 600; color: var(--muted); display: block; margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--glass-border); background: var(--glass-bg); color: var(--text); font-size: 0.9rem; font-family: var(--font-body); }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+  input[type=checkbox] { width: auto; accent-color: var(--accent); }
+  .checkline { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.85rem; }
+  .checkline label { margin: 0; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
+  @media (max-width: 700px) { .grid2 { grid-template-columns: 1fr; } }
+  button { padding: 9px 16px; border-radius: 8px; border: none; cursor: pointer; background: var(--accent); color: var(--accent-ink); font-size: 0.85rem; font-weight: 600; }
+  button.secondary { background: var(--accent-soft); color: var(--accent); }
+  button.danger { background: var(--red-soft); color: var(--red); }
+  button.ghost { background: var(--glass-bg); color: var(--muted); border: 1px solid var(--glass-border); }
+  button:disabled { opacity: .5; cursor: default; }
+  .actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  summary { list-style: none; cursor: pointer; }
+  summary::-webkit-details-marker { display: none; }
+  .add-toggle { cursor: pointer; font-size: 0.82rem; color: var(--accent); font-weight: 600; margin-top: 10px; display: inline-flex; align-items: center; gap: 5px; }
+  .empty { color: var(--muted); font-size: 0.85rem; padding: 10px 0; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border-radius: 20px; font-size: 0.76rem; font-weight: 700; font-family: var(--font-mono); }
+  .pill-ok { background: var(--green-soft); color: var(--green); }
+  .pill-off { background: var(--glass-bg); color: var(--muted); box-shadow: 0 0 0 1px var(--border); }
+  .pill-mqtt { background: var(--accent-soft); color: var(--accent); }
+  .pill-warn { background: var(--amber-soft); color: var(--amber); }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .device-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .device-card { border: 1px solid var(--glass-border); border-radius: var(--radius); padding: 16px 18px; background: var(--glass-bg); box-shadow: var(--shadow); }
+  .device-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .device-name { font-family: var(--font-display); font-weight: 700; font-size: 1rem; }
+  .device-meta { font-size: .76rem; color: var(--muted); font-family: var(--font-mono); margin-top: 2px; }
+  .device-actions { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .device-actions button { padding: 6px 11px; font-size: .76rem; }
+  .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 10px 18px; border-radius: 9px; font-size: 0.85rem; opacity: 0; transition: opacity .25s; }
+  .toast.show { opacity: 0.95; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div>
+    <p class="eyebrow">Home Orchestrator</p>
+    <h1><span class="brand-mark" aria-hidden="true">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M12 5a7 7 0 0 0-4.95 11.95l1.41-1.41a5 5 0 1 1 7.08 0l1.41 1.41A7 7 0 0 0 12 5Zm0 4a3 3 0 0 0-2.12 5.12l1.41-1.41a1 1 0 1 1 1.42 0l1.41 1.41A3 3 0 0 0 12 9Z" fill="currentColor"/>
+      </svg>
+    </span>TP-Link</h1>
+    <div class="subtitle">Puente de ingesta para dispositivos TP-Link (Kasa/Tapo) — consumidos internamente por Lighting y/o expuestos a Home Assistant por MQTT. Usa <code>python-kasa</code>, la misma librería que el propio componente TP-Link de Home Assistant.</div>
+  </div>
+  <div class="topbar-right">
+    <nav class="plugin-switch" id="plugin-switch-nav" aria-label="Cambiar de plugin"></nav>
+  </div>
+</div>
+
+<div class="card">
+  <h2><span>Cuenta TP-Link</span> <span class="hint" id="account-status">—</span></h2>
+  <p class="help">Solo hace falta para dispositivos Tapo/Kasa nuevos (protocolo KLAP) — un Kasa clásico (HS1xx/KP1xx) no la necesita. Es la MISMA cuenta que usarías en la app Tapo/Kasa; nunca se usa para hablar con la nube, solo para el saludo local con el dispositivo.</p>
+  <details id="account-details">
+    <summary><span class="add-toggle">Configurar / cambiar cuenta</span></summary>
+    <div class="grid2" style="margin-top:12px">
+      <div>
+        <label for="ac-username">Email de la cuenta TP-Link</label>
+        <input id="ac-username" type="email" placeholder="tucorreo@ejemplo.com">
+      </div>
+      <div>
+        <label for="ac-password">Contraseña</label>
+        <input id="ac-password" type="password" placeholder="contraseña de la cuenta">
+      </div>
+    </div>
+    <div class="actions">
+      <button type="button" onclick="saveAccount()">Guardar</button>
+    </div>
+  </details>
+</div>
+
+<div class="card">
+  <h2><span>Escanear la red</span> <span class="hint">solo informativo — tú decides si añadir alguno</span></h2>
+  <p class="help">Envía un broadcast a la LAN y espera unos segundos las respuestas — no es un listener permanente, pulsa "Escanear" cada vez que quieras ver qué hay.</p>
+  <div class="actions">
+    <button type="button" id="scan-btn" onclick="scanNow()">Escanear ahora</button>
+  </div>
+  <div id="discovered-grid" class="device-grid" style="margin-top:14px"></div>
+  <div id="discovered-empty" class="empty" style="display:none">Nada visto todavía — pulsa "Escanear ahora".</div>
+</div>
+
+<div class="card">
+  <h2>
+    <span>Dispositivos</span>
+    <span class="hint" id="conn-mqtt">MQTT: —</span>
+  </h2>
+  <div id="device-grid" class="device-grid"></div>
+  <div id="device-empty" class="empty" style="display:none">Todavía no hay ningún dispositivo dado de alta — añade el primero abajo, o "Añadir" uno de los escaneados arriba.</div>
+</div>
+
+<div class="card">
+  <details id="add-device-details">
+    <summary><span class="add-toggle">＋ Nuevo dispositivo</span></summary>
+    <form id="device-form" style="margin-top:16px" onsubmit="return submitDeviceForm(event)">
+      <input type="hidden" id="df-id" value="">
+
+      <label for="df-name">Nombre</label>
+      <input id="df-name" required placeholder="Enchufe salón">
+
+      <label for="df-host">Dirección IP en la LAN</label>
+      <input id="df-host" required placeholder="192.0.2.60">
+      <p class="help">Con la cuenta TP-Link configurada arriba, esto basta para conectar tanto a un Kasa clásico como a un Tapo — <code>python-kasa</code> detecta solo qué protocolo habla.</p>
+
+      <div class="checkline">
+        <input type="checkbox" id="df-expose-mqtt">
+        <label for="df-expose-mqtt">Exponer a Home Assistant por MQTT (además de poder usarse en Lighting)</label>
+      </div>
+
+      <div class="actions">
+        <button type="submit" id="df-submit-btn">Añadir dispositivo</button>
+        <button type="button" class="ghost" onclick="cancelDeviceForm()">Cancelar</button>
+      </div>
+    </form>
+  </details>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const API = "api";
+
+function toast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 2200);
+}
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+let lastDevices = [];
+
+function renderDevices(devices) {
+  const grid = document.getElementById("device-grid");
+  const empty = document.getElementById("device-empty");
+  if (!devices.length) { grid.innerHTML = ""; empty.style.display = "block"; return; }
+  empty.style.display = "none";
+  grid.innerHTML = devices.map(d => {
+    const live = d.live || {};
+    return `
+    <div class="device-card">
+      <div class="device-card-head">
+        <span class="device-name">${esc(d.config.name || d.id)}</span>
+        <span class="pill ${live.connected ? 'pill-ok' : 'pill-off'}">${live.connected ? (live.is_on ? 'encendido' : 'apagado') : 'sin conexión'}</span>
+      </div>
+      <div class="device-meta">${esc(d.config.host)}${live.model ? ' · ' + esc(live.model) : ''}</div>
+      ${d.config.expose_mqtt ? '<span class="pill pill-mqtt" style="margin-top:8px">expuesto por MQTT</span>' : ''}
+      <div class="device-actions">
+        <button class="ghost" onclick="editDevice('${d.id}')">Editar</button>
+        <button class="danger" onclick="deleteDevice('${d.id}', '${esc(d.config.name || d.id).replace(/'/g, "\\'")}')">Eliminar</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function loadDevices() {
+  try {
+    const r = await fetch(`${API}/devices`);
+    lastDevices = await r.json();
+    renderDevices(lastDevices);
+  } catch (e) { /* red temporalmente caida */ }
+}
+
+async function loadStatus() {
+  try {
+    const r = await fetch(`${API}/status`);
+    const s = await r.json();
+    document.getElementById("conn-mqtt").textContent = "MQTT: " + (s.mqtt_connected ? "conectado" : "desconectado");
+  } catch (e) { /* idem */ }
+}
+
+// ------------------------------------------------------- cuenta TP-Link -
+
+async function loadAccount() {
+  try {
+    const r = await fetch(`${API}/account`);
+    const a = await r.json();
+    document.getElementById("account-status").textContent = a.linked ? `configurada (${a.username})` : "sin configurar";
+    if (a.linked) document.getElementById("ac-username").value = a.username;
+  } catch (e) { /* red temporalmente caida */ }
+}
+
+async function saveAccount() {
+  const payload = {
+    username: document.getElementById("ac-username").value.trim(),
+    password: document.getElementById("ac-password").value,
+  };
+  const r = await fetch(`${API}/account`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+  if (r.ok) {
+    toast("Cuenta guardada");
+    document.getElementById("ac-password").value = "";
+    document.getElementById("account-details").open = false;
+    loadAccount();
+  } else {
+    toast("Fallo al guardar la cuenta");
+  }
+}
+
+// -------------------------------------------------------------- escaneo -
+
+let lastDiscovered = [];
+
+function renderDiscovered(devices) {
+  const grid = document.getElementById("discovered-grid");
+  const empty = document.getElementById("discovered-empty");
+  const notAdded = devices.filter(d => !d.already_added);
+  if (!notAdded.length) { grid.innerHTML = ""; empty.style.display = devices.length ? "none" : "block"; return; }
+  empty.style.display = "none";
+  grid.innerHTML = notAdded.map(d => `
+    <div class="device-card">
+      <div class="device-card-head">
+        <span class="device-name">${esc(d.alias || d.host)}</span>
+        ${d.needs_auth ? '<span class="pill pill-warn">pide cuenta</span>' : ''}
+      </div>
+      <div class="device-meta">${esc(d.host)}${d.model ? ' · ' + esc(d.model) : ''}</div>
+      <div class="device-actions">
+        <button onclick="addFromDiscovered('${esc(d.host)}', '${esc((d.alias || '').replace(/'/g, "\\'"))}')">Añadir</button>
+      </div>
+    </div>`).join("");
+}
+
+async function scanNow() {
+  const btn = document.getElementById("scan-btn");
+  btn.disabled = true; btn.textContent = "Escaneando…";
+  try {
+    const r = await fetch(`${API}/discover`, {method: "POST"});
+    lastDiscovered = r.ok ? await r.json() : [];
+    renderDiscovered(lastDiscovered);
+    if (!r.ok) toast("Fallo al escanear la red");
+  } catch (e) {
+    toast("Fallo al escanear la red");
+  }
+  btn.disabled = false; btn.textContent = "Escanear ahora";
+}
+
+function addFromDiscovered(host, alias) {
+  cancelDeviceForm();
+  fillDeviceForm({name: alias || "", host});
+  document.getElementById("add-device-details").open = true;
+  document.getElementById("add-device-details").scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+async function deleteDevice(id, name) {
+  if (!confirm(`¿Eliminar "${name}"? Se cierra la conexión y, si estaba expuesto, se retira de Home Assistant.`)) return;
+  const r = await fetch(`${API}/devices/${id}`, {method: "DELETE"});
+  if (r.ok) { toast("Dispositivo eliminado"); loadDevices(); } else { toast("Fallo al eliminar"); }
+}
+
+function readDeviceForm() {
+  return {
+    name: document.getElementById("df-name").value.trim(),
+    host: document.getElementById("df-host").value.trim(),
+    expose_mqtt: document.getElementById("df-expose-mqtt").checked,
+  };
+}
+
+function fillDeviceForm(cfg) {
+  document.getElementById("df-name").value = cfg.name || "";
+  document.getElementById("df-host").value = cfg.host || "";
+  document.getElementById("df-expose-mqtt").checked = !!cfg.expose_mqtt;
+}
+
+function editDevice(id) {
+  const d = lastDevices.find(x => x.id === id);
+  if (!d) return;
+  document.getElementById("df-id").value = id;
+  fillDeviceForm(d.config);
+  document.getElementById("df-submit-btn").textContent = "Guardar cambios";
+  document.getElementById("add-device-details").open = true;
+  document.getElementById("add-device-details").scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+function cancelDeviceForm() {
+  document.getElementById("device-form").reset();
+  document.getElementById("df-id").value = "";
+  document.getElementById("df-submit-btn").textContent = "Añadir dispositivo";
+  document.getElementById("add-device-details").open = false;
+}
+
+async function submitDeviceForm(ev) {
+  ev.preventDefault();
+  const id = document.getElementById("df-id").value;
+  const payload = readDeviceForm();
+  if (!payload.name || !payload.host) {
+    toast("Nombre y dirección IP son obligatorios");
+    return false;
+  }
+  const url = id ? `${API}/devices/${id}` : `${API}/devices`;
+  const method = id ? "PUT" : "POST";
+  const r = await fetch(url, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+  if (r.ok) {
+    toast(id ? "Dispositivo actualizado" : "Dispositivo añadido");
+    cancelDeviceForm();
+    loadDevices();
+  } else {
+    const body = await r.json().catch(() => ({}));
+    toast(body.error || "Fallo al guardar el dispositivo");
+  }
+  return false;
+}
+
+// Selector de plugins de la cabecera -- dinamico, a partir de
+// /api/core/plugins (solo lo instalado). Esta pagina cuelga de
+// "plugins/tplink/", asi que Energy queda dos niveles arriba.
+const PLUGIN_SWITCH_ICONS = {
+  battery: '<path d="M13 2 4 14h6l-1 8 9-12h-6l1-8Z" fill="currentColor"/>',
+  climate: '<path d="M12 3a3 3 0 0 0-3 3v7.1a4 4 0 1 0 6 0V6a3 3 0 0 0-3-3Zm0 2a1 1 0 0 1 1 1v7.6l.6.5a2 2 0 1 1-3.2 0l.6-.5V6a1 1 0 0 1 1-1Z" fill="currentColor"/>',
+  tuya: '<path d="M6 4h9a2 2 0 0 1 2 2v9l-7 7-9-9V6a2 2 0 0 1 2-2Zm2.5 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z" fill="currentColor"/>',
+  lighting: '<path d="M12 2a7 7 0 0 0-4 12.74V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.26A7 7 0 0 0 12 2Zm-2 17h4v1a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-1Z" fill="currentColor"/>',
+  tplink: '<path d="M12 5a7 7 0 0 0-4.95 11.95l1.41-1.41a5 5 0 1 1 7.08 0l1.41 1.41A7 7 0 0 0 12 5Zm0 4a3 3 0 0 0-2.12 5.12l1.41-1.41a1 1 0 1 1 1.42 0l1.41 1.41A3 3 0 0 0 12 9Z" fill="currentColor"/>',
+};
+const PLUGIN_SWITCH_LABEL = { battery: 'Energy', climate: 'Climate', tuya: 'Tuya', lighting: 'Lighting', tplink: 'TP-Link' };
+async function renderPluginSwitch() {
+  try {
+    const plugins = await (await fetch('../../api/core/plugins')).json();
+    const nav = document.getElementById('plugin-switch-nav');
+    nav.innerHTML = plugins.filter(p => p.installed).map(p => {
+      const href = p.slug === 'battery' ? '../../' : (p.slug === 'tplink' ? './' : `../${p.slug}/`);
+      const current = p.slug === 'tplink' ? ' class="current"' : '';
+      const icon = PLUGIN_SWITCH_ICONS[p.slug] || '';
+      return `<a href="${href}"${current}><svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">${icon}</svg>${PLUGIN_SWITCH_LABEL[p.slug] || p.name}</a>`;
+    }).join('');
+  } catch (e) { /* no bloquea el resto de la pagina */ }
+}
+
+loadDevices();
+loadStatus();
+loadAccount();
+renderPluginSwitch();
+setInterval(loadDevices, 8000);
+setInterval(loadStatus, 8000);
+</script>
+</body>
+</html>
