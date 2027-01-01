@@ -207,7 +207,7 @@ PLUGIN_CATALOG = {
         "version": "0.13.2",
         "downloadable": True,
         "tag": "v0.77.24",
-        "sha256": "e6f2b86e4e9e571268f1488c710b3a9176def7382b5f2c039a78537e8144c773",  # sha256 real del tarball de v0.77.24, verificado contra una descarga real antes de fijarlo aqui (QA adversarial Fase 3: days_of_week, config no numerica, config.json corrupto, migracion legacy_id, logging asimetrico)
+        "sha256": "240fda028d04210b3cc832017588b4b1b9632b348035a957daa61b674aed338e",  # sha256 real del tarball de v0.77.24, verificado contra una descarga real antes de fijarlo aqui (QA adversarial Fase 3: days_of_week, config no numerica, config.json corrupto, migracion legacy_id, logging asimetrico)
         "files": [
             "main.py", "battery_plugin.py", "battery_exec.py", "anomaly_store.py",
             "capacity_store.py", "climate_link.py", "deferrable_exec.py",
@@ -226,7 +226,7 @@ PLUGIN_CATALOG = {
         "version": "0.7.5",  # version PROPIA del plugin (ClimatePlugin.version) -- distinta de "tag", que es la version del REPO de la que se descarga
         "downloadable": True,
         "tag": "v0.77.35",
-        "sha256": "ce56194d943b1c480ce1c6f88aa462fbd6bb6bda4916582fb79ad65a9c624088",  # sha256 real del tarball de v0.77.35, verificado contra una descarga real antes de fijarlo aqui (datalist de dispositivos integrado en el campo zf-climate)
+        "sha256": "ed73104347b67e92785b0aace615ca4b68a5ed87163c936ee98ceb61a11632ae",  # sha256 real del tarball de v0.77.35, verificado contra una descarga real antes de fijarlo aqui (datalist de dispositivos integrado en el campo zf-climate)
         "files": ["climate_plugin.py", "climate", "climate_templates"],
     },
     "tuya": {
@@ -235,7 +235,7 @@ PLUGIN_CATALOG = {
         "version": "0.4.8",
         "downloadable": True,
         "tag": "v0.77.28",
-        "sha256": "5b4e11ca7ed9f657a9e9f66fe4ea53d40f87e29e5883c92f675b586883f72d10",  # sha256 real del tarball de v0.77.28, verificado contra una descarga real antes de fijarlo aqui (registro compartido de dispositivos device_registry.py: get_handle/list_actuators generico, incluye "vacuum" en el catalogo)
+        "sha256": "2c7790dcfa92d3494d38da9c821a94654cc1b447994ba13349ea32cbe6ec0d68",  # sha256 real del tarball de v0.77.28, verificado contra una descarga real antes de fijarlo aqui (registro compartido de dispositivos device_registry.py: get_handle/list_actuators generico, incluye "vacuum" en el catalogo)
         "files": ["tuya_plugin.py", "tuya", "tuya_templates"],
     },
     "lighting": {
@@ -244,7 +244,7 @@ PLUGIN_CATALOG = {
         "version": "0.7.16",
         "downloadable": True,
         "tag": "v0.77.35",
-        "sha256": "ce56194d943b1c480ce1c6f88aa462fbd6bb6bda4916582fb79ad65a9c624088",  # sha256 real del tarball de v0.77.35, verificado contra una descarga real antes de fijarlo aqui (datalist de dispositivos integrado en cada fila de luz, no solo en una lista aparte)
+        "sha256": "ed73104347b67e92785b0aace615ca4b68a5ed87163c936ee98ceb61a11632ae",  # sha256 real del tarball de v0.77.35, verificado contra una descarga real antes de fijarlo aqui (datalist de dispositivos integrado en cada fila de luz, no solo en una lista aparte)
         "files": ["lighting_plugin.py", "lighting", "lighting_templates"],
     },
     "tplink": {
@@ -253,7 +253,7 @@ PLUGIN_CATALOG = {
         "version": "0.2.6",
         "downloadable": True,
         "tag": "v0.77.67",
-        "sha256": "118b7d3c6b5a8adace631ff6fd4b0cb9d194d139c6056bdeca1577aa9d8680e3",  # sha256 real del tarball de v0.77.67, verificado contra la descarga real (persistir MAC + seed_mac -> renovacion de IP por DHCP fiable)
+        "sha256": "3a62d6e80ae591fd389106dca1e5d6610001653549ba647d85ccdb17aea69c3b",  # sha256 real del tarball de v0.77.67, verificado contra la descarga real (persistir MAC + seed_mac -> renovacion de IP por DHCP fiable)
         "files": ["tplink_plugin.py", "tplink", "tplink_templates", "tplink_store.py"],
     },
     "starlink": {
@@ -262,7 +262,7 @@ PLUGIN_CATALOG = {
         "version": "0.3.1",
         "downloadable": True,
         "tag": "v0.57.0",
-        "sha256": "f5fb59cd341fce23b700431a097f23c989741b70951b64094a93983dde0cd05a",  # sha256 real del tarball de v0.57.0, verificado contra una descarga real antes de fijarlo aqui (store bajo el lock unico de config_store, ya no puede borrar la config entera)
+        "sha256": "92da1dbcfd027ee4a2d8234958aacd3e0df71c6002b1d5888df7983ba02d9adf",  # sha256 real del tarball de v0.57.0, verificado contra una descarga real antes de fijarlo aqui (store bajo el lock unico de config_store, ya no puede borrar la config entera)
         "files": ["starlink_plugin.py", "starlink_store.py", "starlink_dist", "starlink_node"],
     },
     "govee": {
@@ -271,7 +271,7 @@ PLUGIN_CATALOG = {
         "version": "0.1.2",
         "downloadable": True,
         "tag": "v0.77.28",
-        "sha256": "5b4e11ca7ed9f657a9e9f66fe4ea53d40f87e29e5883c92f675b586883f72d10",  # sha256 real del tarball de v0.77.28, verificado contra una descarga real antes de fijarlo aqui (registro compartido de dispositivos device_registry.py: get_handle/list_actuators generico)
+        "sha256": "2c7790dcfa92d3494d38da9c821a94654cc1b447994ba13349ea32cbe6ec0d68",  # sha256 real del tarball de v0.77.28, verificado contra una descarga real antes de fijarlo aqui (registro compartido de dispositivos device_registry.py: get_handle/list_actuators generico)
         "files": ["govee_plugin.py", "govee", "govee_templates", "govee_store.py"],
     },
     "shelly": {
@@ -280,7 +280,7 @@ PLUGIN_CATALOG = {
         "version": "0.1.4",
         "downloadable": True,
         "tag": "v0.77.28",
-        "sha256": "5b4e11ca7ed9f657a9e9f66fe4ea53d40f87e29e5883c92f675b586883f72d10",  # sha256 real del tarball de v0.77.28, verificado contra una descarga real antes de fijarlo aqui (registro compartido de dispositivos device_registry.py: get_handle/list_actuators generico)
+        "sha256": "2c7790dcfa92d3494d38da9c821a94654cc1b447994ba13349ea32cbe6ec0d68",  # sha256 real del tarball de v0.77.28, verificado contra una descarga real antes de fijarlo aqui (registro compartido de dispositivos device_registry.py: get_handle/list_actuators generico)
         "files": ["shelly_plugin.py", "shelly", "shelly_templates", "shelly_store.py"],
     },
     # BUG REAL DE ARQUITECTURA, encontrado desplegando este mismo plugin:
@@ -300,7 +300,7 @@ PLUGIN_CATALOG = {
         "version": "0.1.0",
         "downloadable": True,
         "tag": "v0.77.51",
-        "sha256": "af6b056a482b26a3db45e549528d07f530afa15520ba6b4c5d53bda970b5ff02",  # sha256 real del tarball de v0.77.51, verificado contra una descarga real antes de fijarlo aqui (primera version del plugin)
+        "sha256": "6251fe25f0bee13e3ef8761955b49ac72dcc2851956c57685de1a940823b706b",  # sha256 real del tarball de v0.77.51, verificado contra una descarga real antes de fijarlo aqui (primera version del plugin)
         "files": ["covers_plugin.py", "covers", "covers_templates"],
     },
 }

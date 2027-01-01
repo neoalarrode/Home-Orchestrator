@@ -11,7 +11,7 @@
       "version": "0.14.63",
       "downloadable": true,
       "tag": "v0.77.197",
-      "sha256": "2745a77cf6a073a610ac3f11778e04b58bd36e566a881ef1f29164d453712e5c",
+      "sha256": "ac38f0320d481878334bfe16eede4779fbb769818d0b42309cd3b1c246921aef",
       "files": [
         "main.py",
         "battery_plugin.py",
@@ -64,7 +64,7 @@
       "version": "0.7.54",
       "downloadable": true,
       "tag": "v0.77.191",
-      "sha256": "6c943de8101f39449a8bd35c86815b46dba7aaa02d4af3349556d38d3d263ba2",
+      "sha256": "9835fc35dcd0baf1e49448dc50160227b974ba71ea9c5963c7140dbf84fe63b3",
       "files": [
         "climate_plugin.py",
         "climate",
@@ -80,7 +80,7 @@
       "version": "1.0.12",
       "downloadable": true,
       "tag": "v0.77.135",
-      "sha256": "cc723aa43d2b28aed419fded4ee9b2ac1839b621d9a34dc04bd681e42331a9af",
+      "sha256": "5fddb28ee5341f6863c0b9ea780cae47bc68ce31c4540fa992f69b21b03418f4",
       "files": [
         "tuya_plugin.py",
         "tuya_native_plugin.py",
@@ -99,7 +99,7 @@
       "version": "0.7.42",
       "downloadable": true,
       "tag": "v0.77.192",
-      "sha256": "d23e46f5581077105cc23bf405204b0e259b0ddbaa4ce20f01f300e18b78a15e",
+      "sha256": "fa95e8772c447e93ca9025d2e536d0702772bcb6767c48018644cfc8bd052db4",
       "files": [
         "lighting_plugin.py",
         "lighting",
@@ -115,7 +115,7 @@
       "version": "0.2.10",
       "downloadable": true,
       "tag": "v0.77.176",
-      "sha256": "be16d164ebafdb30606ee9eb7a071ea17cbda3093014dbf89cd0fcd5a391577e",
+      "sha256": "4267a0a705714c89a5c6aae84fb4e016cd089fdbfa54a0bcf7e6f5ca6d747e07",
       "files": [
         "tplink_plugin.py",
         "tplink",
@@ -132,7 +132,7 @@
       "version": "0.3.6",
       "downloadable": true,
       "tag": "v0.77.195",
-      "sha256": "67339390f806f602eb466a41e4b610eefa273b833e102c45bb2439771ceb6074",
+      "sha256": "ebf620d6557222c7060d8898129a5fee3c6dc6981ceebb7ff24dfbc5988df89c",
       "files": [
         "starlink_plugin.py",
         "starlink_store.py",
@@ -149,7 +149,7 @@
       "version": "0.2.9",
       "downloadable": true,
       "tag": "v0.77.160",
-      "sha256": "94c2296e9d4da9994f7ab6f2e89d4ea37fab466a07e9e207169eadfb4722dd06",
+      "sha256": "de5cd541f7dc1f3196c2be868cd3115f61d5ac7c8482aa2f1bdad87682cfa81f",
       "files": [
         "govee_plugin.py",
         "govee",
@@ -167,7 +167,7 @@
       "version": "0.1.6",
       "downloadable": true,
       "tag": "v0.77.187",
-      "sha256": "c775dea223c976efd4e7eaaa3f98985dbde8a237da7c5715c1ed704f43e228c1",
+      "sha256": "4c8bb3bb54f21179b36d4252a31ca81cb133a2336eebda426f2915c672e896f6",
       "files": [
         "shelly_plugin.py",
         "shelly",
@@ -184,7 +184,7 @@
       "version": "0.7.2",
       "downloadable": true,
       "tag": "v0.77.153",
-      "sha256": "b494b3316c13411f41d38a27b79a42a491a4845d048151ed5b656cd870d5660d",
+      "sha256": "438ce86d2a251fcedc3798a0539919e07e159cc20282d7f1765578f90a48c87f",
       "files": [
         "covers_plugin.py",
         "covers",
