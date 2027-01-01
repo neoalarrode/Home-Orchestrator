@@ -49,7 +49,7 @@ SECRET_PATTERNS = [
     (r"\b192\.168\.\d{1,3}\.\d{1,3}\b", "IP LAN 192.168.x"),
     (r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "IP 10.x.x.x"),
     (r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b", "IP CGNAT/Tailscale 100.64-127"),
-    (r"example|haos\.[a-z]|larrode", "dominio/usuario de la casa"),
+    (r"example|haos\.[a-z]", "dominio de la casa"),
     (r"(?i)\b(token|secret|passwd|password|api[_-]?key|bearer)\b\s*[:=]\s*['\"][^'\"]{6,}", "credencial embebida"),
     (r"\beyJ[A-Za-z0-9_-]{10,}", "JWT"),
     (r"\bgh[ospur]_[A-Za-z0-9]{20,}", "token de GitHub"),
@@ -59,10 +59,11 @@ SECRET_PATTERNS = [
 ]
 # Terminos personales (dominio, nombre, usuario, ids concretos de una
 # instalacion) NO se escriben aqui: se cargan de la variable de entorno
-# HO_SECRET_TERMS (coma-separada, cada uno es una regex), para que este
-# fichero pueda vivir en el repo publico sin filtrar nada de nadie.
-for _t in filter(None, os.environ.get("HO_SECRET_TERMS", "").split(",")):
-    SECRET_PATTERNS.append((_t.strip(), "termino personal (HO_SECRET_TERMS)"))
+# HO_SECRET_TERMS, separados por ';' (no por coma: una regex puede llevar
+# coma, p.ej. un cuantificador {18,}), cada uno una regex. Asi este fichero
+# vive en el repo publico sin filtrar nada de nadie.
+for _t in filter(None, (s.strip() for s in os.environ.get("HO_SECRET_TERMS", "").split(";"))):
+    SECRET_PATTERNS.append((_t, "termino personal (HO_SECRET_TERMS)"))
 # Falsos positivos conocidos y aceptados (constantes, ejemplos de docstring...).
 ALLOW = [
     r"^\s*[A-Z_]+\s*=\s*\d+\.\d+",          # constantes tipo STANDBY_W = 10.0
