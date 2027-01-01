@@ -28,15 +28,33 @@ from datetime import datetime, timedelta
 # de consumo/solar puede fallar un poco, asi que apuntamos a llegar con un
 # 20% de mas potencia de la estrictamente necesaria, no al filo.
 PACED_CHARGE_SAFETY_MARGIN = 1.2
+# Minimo de la carga repartida en LLANO (W, total de las baterias): por debajo se
+# alargaria horas a una potencia minima por bateria.
+PACED_LLANO_MIN_W = 2400.0
+# Suelo de la carga sostenida en VALLE (total, W). Medido en casa el 30-dic comparando
+# los mismos tramos de SOC: a ~3400 W entra en la bateria el 90 % de lo comprado, a
+# ~1500 W el 84,5 %, a 300-600 W el 64 % y a menos de 300 W el 57 % (el gasto propio
+# del equipo pesa mas cuanto mas dura la carga). 2400 W deja sitio a la casa.
+PACED_VALLE_MIN_W = 3350.0     # 31-dic: tres a plena potencia; el recorte por contrato quita las que no quepan
 
 # Por debajo de esto no hay descarga que planificar: lo que queda disponible es
 # un resto de coma flotante (la bateria justo en su reserva), y el plan mostraba
 # "descarga para cubrir consumo" con 0 W.
 MIN_DISCHARGE_W = 1.0
 
+# Banda muerta de la descarga en VALLE (28-dic, visto en simulacion): se cargaba por
+# debajo de la reserva y se descargaba por encima, sin hueco entre medias. La
+# reserva se mueve con cada previsión de sol (fines de semana y festivos), asi que
+# cargaba y descargaba cada pocos minutos perdiendo un ~28 % en cada ida y vuelta.
+VALLE_DISCHARGE_BAND = 0.10    # fraccion de la capacidad util
+
 # Cuanto del excedente solar PREVISTO se da por seguro al decidir si hace falta
 # cargar de red en llano para la punta (ver `_llano_emergency_target`).
 SOLAR_CONFIDENCE = 0.7
+# Reserva de fin de semana (11-dic, criterio del usuario): un bloque de valle de
+# al menos estas horas seguidas (fin de semana/festivo en 2.0TD) llena las
+# baterias, salvo lo que el sol previsto vaya a meter antes de que acabe.
+WEEKEND_VALLE_MIN_HOURS = 16
 
 
 @dataclass
@@ -72,8 +90,19 @@ def build_plan(
     allow_grid_charging: bool = True,
     paced_charging: bool = False,
     reserve_safety_margin_wh: float = 0.0,
+    roundtrip_eff: float | None = None,
+    wear_eur_per_kwh: float = 0.0,
 ) -> tuple[list[HourPlan], float]:
     """
+    roundtrip_eff (11-dic): eficiencia REAL de ida y vuelta de las baterias
+    (aprendida, ver efficiency_store). Descargar en una hora de llano solo
+    compensa si precio_llano x eficiencia - desgaste > precio_valle; si no, NO
+    se descarga y la energia se guarda (criterio del usuario, 11-dic): la
+    bateria llega mas llena al final del dia, el siguiente valle carga menos y
+    queda reserva para una emergencia. La carga en valle no cambia. Excepcion:
+    lo que el excedente solar previsto no dejaria caber antes del proximo valle
+    si se usa (es gratis). None = comportamiento anterior.
+
     pv_forecast_w / load_forecast_w: listas de potencia media (W) para cada
     una de las proximas horas, empezando por la hora actual (indice 0).
     Ambas listas deben tener la misma longitud (el horizonte, tipicamente 24-36h).
@@ -152,7 +181,17 @@ def build_plan(
     ceiling_wh = max_usable_wh if max_usable_wh is not None else total_capacity_wh
     usable_capacity_wh = ceiling_wh - min_soc_wh
 
+    # Perdidas (12-dic): guardar o sacar energia cuesta. Sin contarlas, el plan
+    # reservaba de menos y las baterias se vaciaban antes de acabar la punta de
+    # la tarde (8, 9 y 10-dic: 1,6-4,2 kWh comprados en punta cada dia). La mitad
+    # de las perdidas medidas al cargar y la otra al descargar.
+    one_way = max(0.5, min(1.0, float(roundtrip_eff))) ** 0.5 if roundtrip_eff else 1.0
+    # Fraccion de la hora en curso que aun queda.
+    frac0 = max(0.1, 1.0 - (now.minute * 60 + now.second) / 3600.0)
+
     deficit_w = [max(0.0, load_forecast_w[i] - pv_forecast_w[i]) for i in range(horizon)]
+    # Lo que cada deficit le quita a la bateria (Wh almacenados).
+    deficit_wh = [d / one_way * (frac0 if i == 0 else 1.0) for i, d in enumerate(deficit_w)]
     surplus_w = [max(0.0, pv_forecast_w[i] - load_forecast_w[i]) for i in range(horizon)]
 
     # --- PASADA A: cuanto deficit de punta y de llano quedan por delante
@@ -167,13 +206,42 @@ def build_plan(
     # previo ya fuera a recargar de sobra.
     future_punta_after = [0.0] * (horizon + 1)
     future_llano_after = [0.0] * (horizon + 1)
+    surplus_before_valle = [0.0] * (horizon + 1)
+    for i in range(horizon - 1, -1, -1):
+        surplus_before_valle[i] = 0.0 if prices_tiers[i][1] == "valle" else surplus_before_valle[i + 1] + surplus_w[i] * one_way
+    # Bloques de valle: longitud (lo visible del horizonte) y excedente solar
+    # que queda hasta su final, para la reserva de fin de semana.
+    valle_block_len = [0] * horizon
+    solar_left_in_block = [0.0] * (horizon + 1)
+    i0 = 0
+    while i0 < horizon:
+        if prices_tiers[i0][1] != "valle":
+            i0 += 1
+            continue
+        j0 = i0
+        while j0 < horizon and prices_tiers[j0][1] == "valle":
+            j0 += 1
+        for k in range(i0, j0):
+            valle_block_len[k] = j0 - i0
+        acc = 0.0
+        for k in range(j0 - 1, i0 - 1, -1):
+            acc += surplus_w[k] * one_way
+            solar_left_in_block[k] = acc
+        i0 = j0
+    valle_prices = [p for p, t in prices_tiers[:horizon] if t == "valle"]
+    ref_valle_price = min(valle_prices) if valle_prices else None
+    llano_worth = [
+        roundtrip_eff is None or ref_valle_price is None or tier != "llano"
+        or price * roundtrip_eff - wear_eur_per_kwh > ref_valle_price
+        for price, tier in prices_tiers[:horizon]
+    ]
     for i in range(horizon - 1, -1, -1):
         if prices_tiers[i][1] == "valle":
             future_punta_after[i] = 0.0
             future_llano_after[i] = 0.0
         else:
-            future_punta_after[i] = future_punta_after[i + 1] + (deficit_w[i] if prices_tiers[i][1] == "punta" else 0.0)
-            future_llano_after[i] = future_llano_after[i + 1] + (deficit_w[i] if prices_tiers[i][1] == "llano" else 0.0)
+            future_punta_after[i] = future_punta_after[i + 1] + (deficit_wh[i] if prices_tiers[i][1] == "punta" else 0.0)
+            future_llano_after[i] = future_llano_after[i + 1] + (deficit_wh[i] if prices_tiers[i][1] == "llano" else 0.0)
     # future_punta_after[i] / future_llano_after[i] = deficit en ese tramo
     # desde la hora i (inclusive) hasta la proxima hora valle (sin pasar de ahi)
 
@@ -222,7 +290,14 @@ def build_plan(
         # verdad -- confirmado en pruebas: 200 Wh por debajo del suelo. El
         # `max(min_soc_wh, ...)` de fuera garantiza que el objetivo NUNCA
         # cae por debajo del suelo fisico, pase lo que pase con la config.
-        return max(min_soc_wh, min(ceiling_wh, min_soc_wh + energy_needed + reserve_safety_margin_wh))
+        target = max(min_soc_wh, min(ceiling_wh, min_soc_wh + energy_needed + reserve_safety_margin_wh))
+        if valle_block_len[i] >= WEEKEND_VALLE_MIN_HOURS:
+            # Reserva de fin de semana: llenas, menos lo que meta el sol que queda
+            # en el bloque (con descuento de confianza). Con sol de sobra, nada
+            # de red. El excedente por encima sigue disponible (rama 5).
+            solar_fill = solar_left_in_block[i + 1] * SOLAR_CONFIDENCE if i + 1 < horizon else 0.0
+            target = max(target, min(ceiling_wh, max(min_soc_wh, ceiling_wh - solar_fill)))
+        return target
 
     def _llano_emergency_target(i: int, soc_now: float) -> float:
         """SOC que hace falta tener AHORA (hora de llano `i`) para que la punta
@@ -249,12 +324,12 @@ def build_plan(
             if tier_j == "valle":
                 break
             if surplus_w[j] > 0:
-                s_sim += min(surplus_w[j] * SOLAR_CONFIDENCE, max_charge_w, max(0.0, ceiling_wh - s_sim))
+                s_sim += min(min(surplus_w[j] * SOLAR_CONFIDENCE, max_charge_w) * one_way, max(0.0, ceiling_wh - s_sim))
             elif tier_j == "punta" and deficit_w[j] > 0:
                 wanted = min(deficit_w[j], max_discharge_w)
-                given = min(wanted, max(0.0, s_sim - min_soc_wh))
-                s_sim -= given
-                shortfall += wanted - given
+                given = min(wanted, max(0.0, s_sim - min_soc_wh) * one_way)
+                s_sim -= given / one_way
+                shortfall += (wanted - given) / one_way
         return min(ceiling_wh, soc_now + shortfall)
 
     # reserve_wh (para mostrar "cuanto hace falta ahora mismo"): si la
@@ -277,6 +352,15 @@ def build_plan(
     for i in range(horizon - 1, -1, -1):
         next_need_idx[i] = i if needs_battery[i] else next_need_idx[i + 1]
 
+    # BUG REAL (14-dic, 14:00): la carga en LLANO existe para la PUNTA que viene,
+    # pero el plazo contaba tambien las horas de llano intermedias, en las que no
+    # se va a descargar (esta todo reservado para esa punta). Con la punta a las
+    # 18 h el plazo salia "a las 15 h" y se cargaba todo en una hora a 1,3 kW.
+    next_punta_idx: list[int | None] = [None] * (horizon + 1)
+    for i in range(horizon - 1, -1, -1):
+        is_need = prices_tiers[i][1] == "punta" and deficit_w[i] > 0
+        next_punta_idx[i] = i if is_need else next_punta_idx[i + 1]
+
     def _paced_charge_limit(i: int, soc_now: float, target_wh: float) -> float:
         """Potencia sostenida que reparte lo que falta hasta que la bateria
         haga falta por primera vez. Si esa necesidad es AHORA MISMO (o no
@@ -298,7 +382,8 @@ def build_plan(
         # cualquier hora de valle por construccion (linea de `needs_battery`
         # de arriba exige tramo != "valle"), asi que `next_need_idx[i]` y
         # `next_need_idx[i+1]` ya coincidian siempre ahi.
-        deadline = next_need_idx[i + 1]
+        in_llano = prices_tiers[i][1] == "llano"
+        deadline = (next_punta_idx if in_llano else next_need_idx)[i + 1]
         if deadline is None:
             return max_charge_w
         # BUG REAL, medido en simulacion: el plan trabaja en pasos de una hora
@@ -312,14 +397,19 @@ def build_plan(
         hours_remaining = deadline - i - elapsed_h
         if hours_remaining <= 0.05:
             return max_charge_w
-        energy_needed_wh = max(0.0, target_wh - soc_now)
-        return min(max_charge_w, (energy_needed_wh / hours_remaining) * PACED_CHARGE_SAFETY_MARGIN)
+        energy_needed_wh = max(0.0, target_wh - soc_now) / one_way
+        paced_w = (energy_needed_wh / hours_remaining) * PACED_CHARGE_SAFETY_MARGIN
+        if in_llano:
+            paced_w = max(paced_w, PACED_LLANO_MIN_W)
+        else:
+            paced_w = max(paced_w, PACED_VALLE_MIN_W)
+        return min(max_charge_w, paced_w)
 
     # Fraccion de la hora en curso que AUN queda: la orden de carga que se emite
     # ahora es una POTENCIA, y para llenar `headroom` Wh en lo que resta de hora
     # hace falta headroom/frac0 W, no headroom W (con eso, ciclo a ciclo, el SOC
     # se acercaba de forma asintotica a la reserva sin llegar a ella).
-    frac0 = max(0.1, 1.0 - (now.minute * 60 + now.second) / 3600.0)
+    # (`frac0`, calculada arriba.)
 
     # --- PASADA B: simulacion hacia adelante ---
     plan: list[HourPlan] = []
@@ -331,10 +421,11 @@ def build_plan(
 
         # 1) Carga gratis con excedente solar, siempre.
         if surplus_w[i] > 0:
-            headroom = ceiling_wh - soc
-            charge = min(surplus_w[i], max_charge_w, headroom)
+            headroom = (ceiling_wh - soc) / one_way
+            ef = frac0 if i == 0 else 1.0
+            charge = min(surplus_w[i], max_charge_w, headroom / ef)
             if charge > 0:
-                soc += charge
+                soc += charge * ef * one_way
                 hp.charge_w = charge
                 hp.charge_source = "solar"
                 hp.reason = "carga con excedente solar"
@@ -350,7 +441,7 @@ def build_plan(
                 target = _reserve_target(i) if tier == "valle" else _llano_emergency_target(i, soc)
                 if soc < target:
                     solar_w = max(0.0, hp.charge_w)
-                    headroom = min(ceiling_wh - soc, target - soc)
+                    headroom = min(ceiling_wh - soc, target - soc) / one_way
                     charge_limit = _paced_charge_limit(i, soc, target) if paced_charging else max_charge_w
                     charge_limit = min(charge_limit, max(0.0, max_charge_w - solar_w))
                     if contracted_power_w > 0:
@@ -360,7 +451,7 @@ def build_plan(
                     ef = frac0 if i == 0 else 1.0
                     extra = min(charge_limit, headroom / ef)
                     if extra > 0:
-                        soc += extra * ef
+                        soc += extra * ef * one_way
                         hp.charge_w = solar_w + extra
                         hp.solar_charge_w = solar_w
                         hp.charge_source = "grid"
@@ -375,7 +466,7 @@ def build_plan(
         #    Se salta por completo en modo "autoconsumo" (allow_grid_charging=False).
         elif allow_grid_charging and tier == "valle" and soc < _reserve_target(i):
             target = _reserve_target(i)
-            headroom = min(ceiling_wh - soc, target - soc)
+            headroom = min(ceiling_wh - soc, target - soc) / one_way
             charge_limit = _paced_charge_limit(i, soc, target) if paced_charging else max_charge_w
             if contracted_power_w > 0:
                 grid_headroom = max(0.0, contracted_power_w - load_forecast_w[i])
@@ -383,7 +474,7 @@ def build_plan(
             ef = frac0 if i == 0 else 1.0
             charge = min(charge_limit, headroom / ef)
             if charge > 0:
-                soc += charge * ef
+                soc += charge * ef * one_way
                 hp.charge_w = charge
                 hp.charge_source = "grid"
                 if paced_charging and charge_limit < max_charge_w:
@@ -412,7 +503,7 @@ def build_plan(
         # cubrir con bateria disponible, comprado a red sin necesidad.
         elif allow_grid_charging and tier == "llano" and soc < _llano_emergency_target(i, soc) - MIN_DISCHARGE_W:
             target = _llano_emergency_target(i, soc)
-            headroom = min(ceiling_wh - soc, target - soc)
+            headroom = min(ceiling_wh - soc, target - soc) / one_way
             charge_limit = _paced_charge_limit(i, soc, target) if paced_charging else max_charge_w
             if contracted_power_w > 0:
                 grid_headroom = max(0.0, contracted_power_w - load_forecast_w[i])
@@ -420,7 +511,7 @@ def build_plan(
             ef = frac0 if i == 0 else 1.0
             charge = min(charge_limit, headroom / ef)
             if charge > 0:
-                soc += charge * ef
+                soc += charge * ef * one_way
                 hp.charge_w = charge
                 hp.charge_source = "grid"
                 if paced_charging and charge_limit < max_charge_w:
@@ -433,9 +524,10 @@ def build_plan(
         # 3) Descarga en PUNTA: siempre prioritaria, cubre el deficit previsto.
         elif deficit_w[i] > 0 and tier == "punta":
             available = max(0.0, soc - min_soc_wh)
-            discharge = min(deficit_w[i], max_discharge_w, available)
+            hour_left = frac0 if i == 0 else 1.0
+            discharge = min(deficit_w[i], max_discharge_w, available * one_way / hour_left)
             if discharge >= MIN_DISCHARGE_W:
-                soc -= discharge
+                soc -= discharge * hour_left / one_way
                 hp.discharge_w = discharge
                 hp.reason = "descarga para cubrir consumo en punta"
 
@@ -449,11 +541,23 @@ def build_plan(
             # a las 23:00 se paraba con un 17 % y se compraba esa hora en llano).
             cushion = 0.0 if (reserved_for_future_punta <= 0 and allow_grid_charging) else reserve_safety_margin_wh
             available = max(0.0, soc - min_soc_wh - reserved_for_future_punta - cushion)
-            discharge = min(deficit_w[i], max_discharge_w, available)
+            solar_room_only = False
+            if not llano_worth[i]:
+                # No compensa (eficiencia real): la energia se GUARDA -- llega mas
+                # llena al final del dia, el proximo valle carga menos y queda de
+                # reserva. Solo se usa lo que el sol previsto no dejaria caber.
+                overflow = soc + surplus_before_valle[i + 1] * SOLAR_CONFIDENCE - ceiling_wh
+                solar_room_only = True
+                available = min(available, max(0.0, overflow))
+            hour_left = frac0 if i == 0 else 1.0
+            discharge = min(deficit_w[i], max_discharge_w, available * one_way / hour_left)
             if discharge >= MIN_DISCHARGE_W:
-                soc -= discharge
+                soc -= discharge * hour_left / one_way
                 hp.discharge_w = discharge
-                hp.reason = "descarga para cubrir consumo en llano"
+                hp.reason = ("descarga en llano para dejar sitio al excedente solar previsto" if solar_room_only
+                             else "descarga para cubrir consumo en llano")
+            elif solar_room_only and soc - min_soc_wh >= MIN_DISCHARGE_W:
+                hp.reason = "sin descargar en llano: con la eficiencia real no compensa, se guarda"
             elif soc - min_soc_wh < MIN_DISCHARGE_W:
                 # Antes decia "reservado para punta posterior" tambien aqui, sin
                 # punta por delante antes del proximo valle (2-nov, 23:00).
@@ -472,10 +576,11 @@ def build_plan(
         #    Ademas libera hueco para no desperdiciar el excedente solar de
         #    mañana. Nunca toca la reserva: solo gasta lo que sobra de ella.
         elif deficit_w[i] > 0 and tier == "valle":
-            available = max(0.0, soc - _reserve_target(i))
-            discharge = min(deficit_w[i], max_discharge_w, available)
+            available = max(0.0, soc - _reserve_target(i) - VALLE_DISCHARGE_BAND * max(0.0, usable_capacity_wh))
+            hour_left = frac0 if i == 0 else 1.0
+            discharge = min(deficit_w[i], max_discharge_w, available * one_way / hour_left)
             if discharge >= MIN_DISCHARGE_W:
-                soc -= discharge
+                soc -= discharge * hour_left / one_way
                 hp.discharge_w = discharge
                 hp.reason = "descarga en valle: reserva de punta/llano ya cubierta, evita comprar de mas"
 

@@ -149,6 +149,30 @@ def discover_zone_ids() -> list[str]:
     return ids
 
 
+# Una zona sin previsión tira la de TODAS (ver combine_heat_forecasts): un
+# tropiezo de HA o de un sensor cambiaba el plan de golpe a la media de otros
+# dias (28-dic, simulado: con ola de frio, un 20 % de consumo de menos). Mientras
+# dure se usa la ultima buena de esa zona, que cubre 24 h, hasta este limite.
+FORECAST_REUSE_HOURS = 6
+_last_forecast: dict[str, dict] = {}
+
+
+def _recent_forecast(entity_id: str, forecast, now: datetime | None = None):
+    if isinstance(forecast, dict) and forecast.get("unmeasured"):
+        _last_forecast.pop(entity_id, None)
+        return forecast
+    if combine_heat_forecasts([forecast], now) is not None:
+        _last_forecast[entity_id] = forecast
+        return forecast
+    last = _last_forecast.get(entity_id)
+    if last is None:
+        return forecast
+    start = datetime.fromisoformat(last["start"])
+    start = start if start.tzinfo else start.astimezone()
+    age_h = ((now or datetime.now().astimezone()) - start).total_seconds() / 3600
+    return last if age_h < FORECAST_REUSE_HOURS + 1 else forecast
+
+
 def read_live_power_w(zone_ids: list[str]) -> dict:
     """
     Lee "zone_power_w" AHORA MISMO (siempre fresco, nunca cacheado) de
@@ -181,7 +205,7 @@ def read_live_power_w(zone_ids: list[str]) -> dict:
         try:
             state = ha_client.get_state(entity_id)
         except Exception:
-            forecasts.append(None)
+            forecasts.append(_recent_forecast(entity_id, None))
             continue
         entry = _entry_from_state(state)
         detail.append({"name": entry["name"], "power_w": entry["power_w"], "unknown": entry["unknown"]})
@@ -190,7 +214,7 @@ def read_live_power_w(zone_ids: list[str]) -> dict:
         else:
             total += entry["power_w"]
             unmetered_total += entry.get("unmetered_w") or 0.0
-        forecasts.append((state.get("attributes") or {}).get("heat_forecast"))
+        forecasts.append(_recent_forecast(entity_id, (state.get("attributes") or {}).get("heat_forecast")))
     return {"total_w": total, "unmetered_w": unmetered_total, "zones": detail, "unknown_zone_names": unknown_names,
             "heat_forecast": combine_heat_forecasts(forecasts)}
 
@@ -200,7 +224,11 @@ def combine_heat_forecasts(forecasts: list, now: datetime | None = None) -> list
     que publica cada zona (`heat_forecast` = {"start": iso, "w": [...]}, ver
     climate/heat_forecast.py). None si CUALQUIER zona no tiene previsión
     fiable: mezclar zonas con y sin previsión subestimaria el consumo, y
-    entonces Energy sigue con su media historica de siempre."""
+    entonces Energy sigue con su media historica de siempre. Excepcion: las zonas
+    cuya potencia no se conoce (`unmeasured`) se saltan -- no estan en el historico
+    de climatizacion que se resta, asi que ya van dentro del consumo de la casa
+    (12-dic: el Salon dejaba a Energy sin la previsión de todas)."""
+    forecasts = [fc for fc in forecasts or [] if not (isinstance(fc, dict) and fc.get("unmeasured"))]
     if not forecasts:
         return None
     now_h = (now or datetime.now().astimezone()).replace(minute=0, second=0, microsecond=0)

@@ -29,7 +29,7 @@ se dice en el log, que es mejor que un numero que nadie puede verificar.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("energy_recovery")
 
@@ -54,6 +54,13 @@ MAX_GAP_HOURS = 48.0
 # cambiar el otro.
 IMPLAUSIBLE_POWER_CEILING_W = 30000.0
 
+# Una potencia se da por buena como mucho este rato sin otra lectura. 28-dic
+# (simulado): con el medidor sin conexion, o con HA tambien parado (un apagon), la
+# ultima potencia se alargaba todo el hueco: 2 h a 4 kW, 7,9 kWh que no existieron.
+MAX_HOLD_SECONDS = 900
+# Sin conexion mas de esto: ese rato no se cuenta (un corte breve si se rellena).
+MAX_UNAVAILABLE_SECONDS = 300
+
 
 def integrate_series(points: list[dict], start: datetime, end: datetime) -> float:
     """Wh integrados de una serie de potencia (W) entre `start` y `end`.
@@ -70,7 +77,7 @@ def integrate_series(points: list[dict], start: datetime, end: datetime) -> floa
     if end <= start:
         return 0.0
 
-    muestras: list[tuple[datetime, float]] = []
+    muestras: list[tuple[datetime, float | None]] = []      # None = sin dato
     for p in points:
         ts = _parse_ts(p.get("last_updated"))
         if ts is None:
@@ -78,7 +85,8 @@ def integrate_series(points: list[dict], start: datetime, end: datetime) -> floa
         try:
             valor = float(p.get("state"))
         except (TypeError, ValueError):
-            continue  # "unavailable", "unknown"... no es una lectura
+            muestras.append((ts, None))  # "unavailable", "unknown"... no es una lectura
+            continue
         if abs(valor) > IMPLAUSIBLE_POWER_CEILING_W:
             log.warning(
                 "Lectura histórica descartada por inverosímil al reconstruir el hueco: "
@@ -91,21 +99,18 @@ def integrate_series(points: list[dict], start: datetime, end: datetime) -> floa
         return 0.0
     muestras.sort(key=lambda x: x[0])
 
-    total_wh = 0.0
-    actual: float | None = None
-    cursor = start
+    # Cada lectura con su final: la siguiente, el corte de conexion (si fue largo) o el tope.
+    tramos: list[tuple[datetime, float, datetime]] = []
     for ts, valor in muestras:
-        if ts <= start:
-            actual = valor  # con esta potencia se entra al hueco
-            continue
-        if ts >= end:
-            break
-        if actual is not None:
-            total_wh += actual * ((ts - cursor).total_seconds() / 3600.0)
-        cursor, actual = ts, valor
-    if actual is not None and cursor < end:
-        total_wh += actual * ((end - cursor).total_seconds() / 3600.0)
-    return total_wh
+        if valor is not None:
+            if tramos and tramos[-1][2] > ts:
+                tramos[-1] = (*tramos[-1][:2], ts)
+            tramos.append((ts, valor, ts + timedelta(seconds=MAX_HOLD_SECONDS)))
+        elif tramos and tramos[-1][2] > ts + timedelta(seconds=MAX_UNAVAILABLE_SECONDS):
+            tramos[-1] = (*tramos[-1][:2], ts + timedelta(seconds=MAX_UNAVAILABLE_SECONDS))
+
+    return sum(v * max(0.0, (min(hasta, end) - max(desde, start)).total_seconds()) / 3600.0
+               for desde, v, hasta in tramos)
 
 
 def _parse_ts(valor) -> datetime | None:
@@ -251,6 +256,7 @@ def _signo(puntos: list[dict], positivo: bool) -> list[dict]:
         try:
             v = float(p.get("state"))
         except (TypeError, ValueError):
+            salida.append(p)            # el corte de conexion tambien se tiene en cuenta
             continue
         valor = v if positivo else -v
         salida.append({**p, "state": max(0.0, valor)})

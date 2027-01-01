@@ -21,6 +21,8 @@ import battery_exec
 import logging
 import math
 
+import efficiency_store
+
 import scheduler
 import scheduler_dp
 
@@ -96,7 +98,7 @@ def decide(
     )
     if general_cfg.get("planner", DEFAULT_PLANNER) == "dp":
         try:
-            rt = float(general_cfg.get("battery_roundtrip_efficiency_pct") or 88) / 100
+            rt = float(general_cfg.get("_roundtrip_eff") or efficiency_store.DEFAULT_ROUNDTRIP)
             eta = math.sqrt(min(1.0, max(0.5, rt)))
             plan, reserve_wh = scheduler_dp.build_plan_dp(
                 **common, eta_charge=eta, eta_discharge=eta,
@@ -109,7 +111,11 @@ def decide(
             log.warning("El motor 'dp' fallo; se usa el planificador 'classic' en este ciclo", exc_info=True)
             plan, reserve_wh = scheduler.build_plan(**common)
     else:
-        plan, reserve_wh = scheduler.build_plan(**common)
+        plan, reserve_wh = scheduler.build_plan(
+            **common,
+            roundtrip_eff=float(general_cfg.get("_roundtrip_eff") or efficiency_store.DEFAULT_ROUNDTRIP),
+            wear_eur_per_kwh=float(general_cfg.get("battery_wear_eur_kwh", 0.01) or 0),
+        )
     return CycleDecision(
         plan=plan, reserve_wh=reserve_wh, total_capacity_wh=total_capacity_wh,
         current_soc_wh=current_soc_wh, current_soc_pct=current_soc_pct, min_soc_wh=min_soc_wh,

@@ -35,8 +35,22 @@ class FixedTariffConfig:
     weekend_is_valle: bool = True
 
 
+# Festivos que la 2.0TD trata como un domingo (valle las 24 h): los nacionales
+# de fecha fija no sustituibles y el 6 de enero (Circular CNMC 3/2020). Los
+# autonomicos y locales, los trasladados y Viernes Santo NO cuentan.
+# BUG REAL (visto el 12-dic): solo se miraba el dia de la semana, y el martes
+# 8-dic se descargaron las baterias "en punta" con toda la jornada en valle.
+NATIONAL_HOLIDAYS = frozenset({
+    (1, 1), (1, 6), (5, 1), (8, 15), (10, 12), (11, 1), (12, 6), (12, 8), (12, 25),
+})
+
+
+def is_all_day_valle(dt: datetime) -> bool:
+    return dt.weekday() >= 5 or (dt.month, dt.day) in NATIONAL_HOLIDAYS
+
+
 def _fixed_price_for_hour(dt: datetime, cfg: FixedTariffConfig) -> tuple[float, str]:
-    if cfg.weekend_is_valle and dt.weekday() >= 5:
+    if cfg.weekend_is_valle and is_all_day_valle(dt):
         return cfg.valle_price, "valle"
     h = dt.hour
     for start, end in cfg.punta_periods:

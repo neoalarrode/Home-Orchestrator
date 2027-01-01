@@ -64,7 +64,7 @@ def set_total_wh(wh: float, since: str | None = None) -> dict:
 def accumulate(wh: float) -> None:
     """Suma `wh` (siempre >= 0, energia real movida desde la ultima
     lectura) al total de por vida."""
-    if wh <= 0:
+    if not 0 < wh < float("inf"):   # un nan/inf dejaria el acumulado inservible para siempre
         return
     # Ciclo completo bajo el mismo lock: sin el, la reconstruccion del historico
     # (`set_total_wh`) y el bucle en vivo podian pisarse el uno al otro.

@@ -30,7 +30,7 @@ def accumulate(key: str, wh: float) -> dict:
     with _lock:
         data = _load()
         entry = data.get(key) if isinstance(data.get(key), dict) else {"since": None, "wh": 0.0}
-        if wh > 0:
+        if 0 < wh < float("inf"):
             if entry.get("since") is None:
                 entry["since"] = datetime.now().isoformat()
             entry["wh"] = float(entry.get("wh") or 0.0) + wh

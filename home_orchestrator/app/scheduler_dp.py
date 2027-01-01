@@ -247,6 +247,7 @@ def build_plan_dp(
             hp.charge_w = ec / dt
             if grid_ac > 1e-6:
                 hp.charge_source = "grid"
+                hp.solar_charge_w = solar_ac / dt      # como el motor clasico: la parte de sol de una hora mixta
                 hp.reason = f"carga desde red ({price:.3f} EUR/kWh): energia mas barata que la que se ahorra despues"
                 if grid_ac >= ec - 1e-6:
                     pass

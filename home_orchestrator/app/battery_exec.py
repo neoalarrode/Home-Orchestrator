@@ -6,7 +6,11 @@ y ejecucion contra Home Assistant (o solo simulacion en modo dry-run).
 
 from __future__ import annotations
 
+import os
+import json_store
 import logging
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -302,6 +306,8 @@ class Battery:
             # BLE primero (limites en vatios de verdad, mas preciso) — Cloud
             # solo como red de seguridad si BLE no responde (p.ej. fuera de
             # alcance del proxy), nunca al reves.
+            if ecoflow_ble.order_failed_recently(self.ecoflow_ble_address):
+                return via_cloud() or via_ble()     # acaba de no contestar: no esperar otros 40 s
             return via_ble() or via_cloud()
         return via_cloud()
 
@@ -324,8 +330,17 @@ class Battery:
         if self.ecoflow_mode == "bluetooth":
             return via_ble()
         if self.ecoflow_mode == "hybrid":
+            if ecoflow_ble.order_failed_recently(self.ecoflow_ble_address):
+                return via_cloud() or via_ble()     # acaba de no contestar: no esperar otros 40 s
             return via_ble() or via_cloud()
         return via_cloud()
+
+    def ecoflow_set_base_load(self, watts: float) -> bool:
+        """Carga base del modo semiautomatico (solo por Bluetooth: la nube no la
+        expone). False si no hay Bluetooth configurado o no se confirma."""
+        if not (self.ecoflow_ble_address and self.ecoflow_user_id):
+            return False
+        return ecoflow_ble.set_base_load(self.ecoflow_ble_address, self.ecoflow_user_id, watts)
 
     # Cuatro controles EcoFlow adicionales (reserva de emergencia, vertido a
     # red, salidas AC, limite de importacion de red) — MISMO patron
@@ -457,6 +472,45 @@ def _distribute(total_w: float, items: list[tuple[Battery, float, float]]) -> di
     return result
 
 
+# 31-dic (ensayo medido, idea del usuario): cargando despacio se pierde mas (Patio 81-85 %
+# a 300-415 W y 87 % a 1040 W; Despacho 76-80 % y 86 %). Desde la red cargan las que
+# quepan, cada una a su potencia maxima, y las demas esperan sin carga.
+FULL_CHARGE_TOLERANCE_W = 100.0     # la que ya carga no se quita por pasarse de esto
+FULL_CHARGE_ADD_HOLD_S = 300.0      # tras quitar una, espera antes de meter otra
+FULL_CHARGE_MIN_W = 300.0           # si no cabe ninguna entera, la primera con lo que haya
+_full_charging: list[str] = []
+_full_dropped_at: float | None = None
+
+
+def _distribute_full(total_w: float, items: list[tuple[Battery, float, float]], now_ts: float) -> dict[str, float]:
+    """Como `_distribute`, pero sin repartir: las que quepan enteras en `total_w`."""
+    global _full_charging, _full_dropped_at
+    result = {b.id: 0.0 for b, _, _ in items}
+    pool = {b.id: (cap, head) for b, cap, head in items if cap > 0 and head > 0}
+    kept, left = [], total_w
+    for bid in [x for x in _full_charging if x in pool]:
+        if pool[bid][0] <= left + FULL_CHARGE_TOLERANCE_W:
+            kept.append(bid)
+            left -= pool[bid][0]
+        else:
+            _full_dropped_at = now_ts
+    waiting = kept and _full_dropped_at is not None and now_ts - _full_dropped_at < FULL_CHARGE_ADD_HOLD_S
+    if not waiting:
+        # Antes la que mas horas necesita: que no se quede una grande sola al final.
+        for bid in sorted((x for x in pool if x not in kept), key=lambda x: -pool[x][1] / pool[x][0]):
+            if pool[bid][0] <= left:
+                kept.append(bid)
+                left -= pool[bid][0]
+    for bid in kept:
+        result[bid] = pool[bid][0]
+    if not kept and pool and total_w >= FULL_CHARGE_MIN_W:
+        first = next((x for x in _full_charging if x in pool), None) or max(pool, key=lambda x: pool[x][1] / pool[x][0])
+        kept = [first]
+        result[first] = min(total_w, pool[first][0])
+    _full_charging = kept
+    return result
+
+
 def _round_preserving_sum(assigned: dict[str, float], total_w: float) -> dict[str, int]:
     """Redondea la potencia asignada a cada bateria a un entero de vatios sin
     que la SUMA de los redondeos supere nunca `total_w` -- BUG REAL,
@@ -487,8 +541,44 @@ def _round_preserving_sum(assigned: dict[str, float], total_w: float) -> dict[st
     return result
 
 
+# BUG REAL (14-dic, 08-10 h): al llegar al 100 % la STREAM descarga sola 5 min a
+# ~1200 W (cosa del equipo) y baja al 97 %. El plan la volvia a llenar de red y
+# eso disparaba otra descarga: 4 veces en dos horas, vertiendo parte. Una bateria
+# que ya se ha llenado no se recarga DE RED hasta que baje esto de su tope.
+FULL_RECHARGE_GAP_PCT = 5.0
+FULL_HOLD_PATH = os.environ.get("FULL_HOLD_PATH", "/data/full_hold.json")
+_full_hold: set[str] = set()
+_full_hold_saved: set[str] | None = None   # lo que hay en disco; None = aun sin leer
+
+
+def _update_full_hold(batteries: list[Battery], socs: dict) -> set[str]:
+    """Baterias ya llenas. Se guarda: un reinicio a mitad de la noche lo olvidaba."""
+    global _full_hold_saved
+    if _full_hold_saved is None:
+        saved = json_store.load(FULL_HOLD_PATH)
+        _full_hold_saved = {str(x) for x in saved} if isinstance(saved, list) else set()
+        _full_hold.update(_full_hold_saved)
+    _mark_full(batteries, socs)
+    if _full_hold != _full_hold_saved:
+        _full_hold_saved = set(_full_hold)
+        json_store.save(FULL_HOLD_PATH, sorted(_full_hold))
+    return _full_hold
+
+
+def _mark_full(batteries: list[Battery], socs: dict) -> None:
+    for b in batteries:
+        soc = socs.get(b.id)
+        if soc is None:
+            continue
+        if soc >= b.max_soc_pct - 0.5:
+            _full_hold.add(b.id)
+        elif soc <= b.max_soc_pct - FULL_RECHARGE_GAP_PCT:
+            _full_hold.discard(b.id)
+
+
 def plan_distribution(batteries: list[Battery], charge_w: float, discharge_w: float,
-                       pv_surplus_w: float = 0.0, socs: dict | None = None) -> dict:
+                       pv_surplus_w: float = 0.0, socs: dict | None = None,
+                       grid_charge: bool = False, hours_left: float | None = None) -> dict:
     """
     SOC real de cada bateria. Si el llamador ya lo leyo este mismo ciclo
     (run_cycle en main.py lo necesita antes, para el SOC agregado del
@@ -530,6 +620,7 @@ def plan_distribution(batteries: list[Battery], charge_w: float, discharge_w: fl
         for b in unavailable
     ]
 
+    held = _update_full_hold(available, socs)
     if charge_w > 0 and available:
         items = []
         for b in available:
@@ -537,12 +628,27 @@ def plan_distribution(batteries: list[Battery], charge_w: float, discharge_w: fl
             max_soc_wh = b.max_soc_pct / 100 * b.capacity_wh
             headroom = max(0.0, max_soc_wh - soc_wh)
             items.append((b, b.max_charge_w, headroom))
-        assigned = _distribute(charge_w, items)
-        rounded = _round_preserving_sum(assigned, charge_w)
+        full = grid_charge and len(available) > 1
+        if full:
+            pending = [(b, cap, 0.0 if b.id in held else head) for b, cap, head in items]
+            assigned = _distribute_full(charge_w, pending, time.time())
+            # Si asi no da tiempo a llenarlas, manda llegar llenas: todas a la vez.
+            need_w = sum(h for _, _, h in pending) / 0.85 / max(hours_left, 0.05) if hours_left is not None else 0.0
+            if need_w > sum(assigned.values()) and sum(assigned.values()) < charge_w:
+                assigned, full = _distribute(charge_w, items), False
+        else:
+            assigned = _distribute(charge_w, items)
+        if grid_charge:
+            # Su parte no pasa a las demas: no hace falta en otro sitio.
+            assigned = {bid: (0.0 if bid in held else w) for bid, w in assigned.items()}
+        rounded = {k: round(v) for k, v in assigned.items()} if full else _round_preserving_sum(assigned, charge_w)
         action = "charge"
         per_battery += [
             {"id": b.id, "name": b.name, "soc_pct": socs[b.id], "power_w": rounded[b.id],
-             "capacity_wh": b.capacity_wh, "enabled": assigned[b.id] > 1, "note": "reparto por capacidad",
+             "capacity_wh": b.capacity_wh, "enabled": assigned[b.id] > 1,
+             "note": ("ya llena: no se rellena de red" if grid_charge and b.id in held else
+                      "a plena potencia" if full and assigned[b.id] > 1 else
+                      "espera turno de carga" if full else "reparto por capacidad"),
              "ecoflow_source": b.last_ecoflow_source if b.source == "ecoflow" else None}
             for b in available
         ]
@@ -637,8 +743,75 @@ def _ecoflow_group_plan(batteries: list[Battery], distribution: dict) -> dict[st
     return groups
 
 
+# Cada grupo recibe sus ordenes en su propio hilo y el ciclo no espera mas de esto:
+# una bateria que no contesta (40 s por Bluetooth) no retrasa a las demas ni al plan.
+SEND_WAIT_SECONDS = 10.0
+_sending_groups: set[str] = set()       # con una orden del plan aun sin contestar
+_sending_lock = threading.Lock()
+
+
+def _launch(fn, name: str) -> threading.Thread:
+    t = threading.Thread(target=fn, name=f"plan-{name}", daemon=True)
+    t.start()
+    return t
+
+
+def _wait_sent(threads: list, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+
+
+def _send_all(pending: dict[str, list], now: datetime) -> dict[int, str]:
+    """Manda las ordenes de cada grupo (en paralelo entre grupos, en orden dentro de
+    cada uno). Devuelve lo que hay que añadir a cada linea del registro."""
+    notes: dict[int, str] = {}
+    finished: set[int] = set()
+
+    def run(key: str, orders: list) -> None:
+        try:
+            for battery_id, signature, apply, on_result, index in orders:
+                try:
+                    apply()
+                    _note_command(battery_id, signature, now)
+                    if on_result:
+                        on_result(True)
+                except Exception as e:
+                    # Un envio a medias deja el equipo en un estado que ya no
+                    # es el de la ultima orden anotada: se olvida para que el
+                    # proximo ciclo la reenvie en vez de omitirla.
+                    _last_command.pop(battery_id, None)
+                    if on_result:
+                        on_result(False)
+                    notes[index] = f" — AVISO: no se pudo aplicar en Home Assistant ({e})"
+                finished.add(index)
+        finally:
+            with _sending_lock:
+                _sending_groups.discard(key)
+
+    threads = []
+    for key, orders in pending.items():
+        with _sending_lock:
+            busy = key in _sending_groups
+            _sending_groups.add(key)
+        if busy:
+            for order in orders:
+                notes[order[4]] = " [la orden anterior sigue sin contestar: se manda en cuanto acabe]"
+                finished.add(order[4])
+            continue
+        threads.append(_launch(lambda key=key, orders=orders: run(key, orders), key))
+    _wait_sent(threads, SEND_WAIT_SECONDS)
+    out = dict(notes)
+    for orders in pending.values():
+        for order in orders:
+            if order[4] not in finished:
+                out[order[4]] = " [mandada, sin contestar todavia]"
+    return out
+
+
 def execute(batteries: list[Battery], distribution: dict, dry_run: bool = True,
-            semi_hold_ids: set[str] | frozenset = frozenset()) -> list[str]:
+            semi_hold_ids: set[str] | frozenset = frozenset(),
+            bypass_ids: set[str] | frozenset = frozenset()) -> list[str]:
     """
     Aplica la distribucion a HA. En dry_run solo devuelve lo que HARIA.
 
@@ -653,6 +826,7 @@ def execute(batteries: list[Battery], distribution: dict, dry_run: bool = True,
     by_id = {b.id: b for b in batteries}
     now = datetime.now(timezone.utc)
     groups = _ecoflow_group_plan(batteries, distribution)
+    pending: dict[str, list] = {}       # grupo -> [(bateria, firma, envio, aviso, linea)]
 
     for entry in distribution["per_battery"]:
         b = by_id[entry["id"]]
@@ -669,14 +843,13 @@ def execute(batteries: list[Battery], distribution: dict, dry_run: bool = True,
                 failed_at = _safe_stop_failed_at.get(b.id)
                 retry_ok = failed_at is None or (now - failed_at).total_seconds() >= SAFE_STOP_RETRY_SECONDS
                 if not dry_run and retry_ok and _command_send_allowed(b.id, signature, now, refresh_seconds=COMMAND_REFRESH_SECONDS):
-                    try:
-                        _safe_stop_charge(b)
-                        _note_command(b.id, signature, now)
-                        _safe_stop_failed_at.pop(b.id, None)
-                    except Exception as e:
-                        _last_command.pop(b.id, None)
-                        _safe_stop_failed_at[b.id] = now
-                        line += f" — AVISO: no se pudo aplicar en Home Assistant ({e})"
+                    def stopped(ok, bid=b.id):
+                        if ok:
+                            _safe_stop_failed_at.pop(bid, None)
+                        else:
+                            _safe_stop_failed_at[bid] = now
+                    pending.setdefault(_ecoflow_group_key(b) or b.id, []).append(
+                        (b.id, signature, lambda b=b: _safe_stop_charge(b), stopped, len(log_lines)))
             log_lines.append(("[SIMULACION] " if dry_run else "") + line)
             continue
         _soc_unavailable_since.pop(b.id, None)
@@ -725,17 +898,32 @@ def execute(batteries: list[Battery], distribution: dict, dry_run: bool = True,
             # controlando (no se ve por Bluetooth, sin SOC, seguimiento apagado):
             # con la tarea de descarga activa entregaria su carga base, la que
             # tuviera (1200 W de fabrica al crear un grupo, 2-nov), sin nadie que
-            # la ajuste a la casa. Cargar si puede (su limite si se respeta); lo
-            # demas, carga y descarga desactivadas.
+            # la ajuste a la casa. Cargar si puede (su limite si se respeta).
+            # Lo demas: carga base a 0 y la tarea de descarga ACTIVA a 0 W
+            # (peticion del usuario, 26-nov: "descarga a 0 W", nunca sin tarea;
+            # asi el seguimiento la retoma sin tener que rehacer tareas).
+            # CAMBIO 11-dic (criterio del usuario: standby = carga OFF + descarga
+            # ACTIVA a 0 W, siempre): antes, si la carga base a 0 no se confirmaba
+            # (Bluetooth caido: la carga base solo existe por BLE) se DESACTIVABA
+            # la descarga, y sin tarea de descarga la STREAM vuelve a su
+            # autoconsumo y descarga igual. Ahora carga off y descarga a 0 W van
+            # siempre (por la nube si no hay Bluetooth): el limite de 0 W corta
+            # tambien la carga base que tuviera puesta.
             signature = ("semi_hold",)
-            line = (f"[{b.name}] semiautomatico sin seguimiento: carga y descarga desactivadas "
-                    f"(su carga base no se puede ajustar ahora, SOC {soc_txt})")
+            line = (f"[{b.name}] semiautomatico sin seguimiento: standby, descarga a 0 W "
+                    f"(carga desactivada, SOC {soc_txt})")
 
             def apply(b=b):
                 ok_off = b.ecoflow_set_charging_task(enable=False)
-                ok_dis = b.ecoflow_set_discharging_task(enable=False)
+                ok_dis = b.ecoflow_set_discharging_task(enable=True, power_limit_w=0)
+                try:
+                    # Solo por Bluetooth; si no se confirma no es fallo del standby
+                    # (el limite a 0 W ya corta la salida) y se repite al refrescar.
+                    b.ecoflow_set_base_load(0)
+                except Exception:
+                    pass
                 if not (ok_off and ok_dis):
-                    raise RuntimeError("EcoFlow no confirmo la desactivacion de carga y descarga")
+                    raise RuntimeError("EcoFlow no confirmo el standby (carga off, descarga a 0 W)")
         elif group and group["discharge_limit_w"] > 0 and not entry["enabled"]:
             limit = group["discharge_limit_w"]
             signature = ("discharge_group", limit)
@@ -804,6 +992,19 @@ def execute(batteries: list[Battery], distribution: dict, dry_run: bool = True,
                         ha_client.set_number(b.discharge_power_limit_entity, 0)
                     else:
                         ha_client.turn_off(b.discharge_switch)
+        elif is_ecoflow and (action == "charge" or (action == "idle" and b.id in bypass_ids)):
+            # 31-dic (medido en la EF-60999 y la del Despacho): con la descarga activa a
+            # 0 W el limite corta lo que va a la casa, pero sus enchufes salen de la
+            # bateria (8-12 y 4-7 puntos por hora en llano). Con la descarga fuera y la
+            # carga activa a 0 W hacen bypass: salen de la red y la bateria no se mueve.
+            signature = ("bypass",)
+            line = f"[{b.name}] enchufes de la red: carga activa a 0 W, descarga desactivada (SOC {soc_txt})"
+
+            def apply(b=b):
+                ok_off = b.ecoflow_set_discharging_task(enable=False)
+                ok_on = b.ecoflow_set_charging_task(enable=True, power_limit_w=0, target_soc=b.max_soc_pct)
+                if not (ok_off and ok_on):
+                    raise RuntimeError("EcoFlow no confirmo el paso de los enchufes a la red")
         else:
             signature = ("none",)
             line = f"[{b.name}] sin accion (SOC {soc_txt})"
@@ -824,18 +1025,13 @@ def execute(batteries: list[Battery], distribution: dict, dry_run: bool = True,
 
         if not dry_run:
             if _command_send_allowed(b.id, signature, now, refresh_seconds=COMMAND_REFRESH_SECONDS):
-                try:
-                    apply()
-                    _note_command(b.id, signature, now)
-                except Exception as e:
-                    # Un envio a medias deja el equipo en un estado que ya no
-                    # es el de la ultima orden anotada: se olvida para que el
-                    # proximo ciclo la reenvie en vez de omitirla.
-                    _last_command.pop(b.id, None)
-                    line += f" — AVISO: no se pudo aplicar en Home Assistant ({e})"
+                pending.setdefault(_ecoflow_group_key(b) or b.id, []).append(
+                    (b.id, signature, apply, None, len(log_lines)))
             else:
                 line += " [misma orden ya enviada hace poco, omitida]"
 
         log_lines.append(("[SIMULACION] " if dry_run else "") + line)
 
+    for index, note in _send_all(pending, now).items():
+        log_lines[index] += note
     return log_lines

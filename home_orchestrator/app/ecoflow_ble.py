@@ -25,6 +25,7 @@ Los 5 servicios del puente (ver su propio repositorio):
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 
@@ -76,6 +77,47 @@ _address_locks: dict[str, threading.Lock] = {}
 _address_locks_guard = threading.Lock()
 _last_fresh_attempt: dict[str, float] = {}
 _last_fresh_failed: dict[str, bool] = {}
+
+
+def state_age(address: str) -> float:
+    """Segundos desde la ultima lectura buena (infinito si no hay ninguna)."""
+    with _state_cache_lock:
+        ts = _state_cache_ts.get(address)
+    return float("inf") if ts is None else time.time() - ts
+
+
+def last_read_failed(address: str) -> bool:
+    """La ultima lectura por Bluetooth de esta bateria no llego (lo guardado es de antes)."""
+    return bool(_last_fresh_failed.get(address))
+
+
+# Ultima orden que no llego, por bateria. Durante este rato, quien pueda elegir
+# (modo hibrido) prueba antes por la nube: cada intento por Bluetooth a un equipo
+# que no contesta son BLE_CALL_TIMEOUT_SECONDS de espera.
+ORDER_FAILED_SECONDS = 60
+_order_failed_at: dict[str, float] = {}
+
+
+def _note_order(fn):
+    """Apunta si la orden llego o no."""
+    @functools.wraps(fn)
+    def wrapper(address, *args, **kwargs):
+        ok = False
+        try:
+            ok = fn(address, *args, **kwargs)
+            return ok
+        finally:
+            if ok:
+                _order_failed_at.pop(address, None)
+            else:
+                _order_failed_at[address] = time.monotonic()
+    return wrapper
+
+
+def order_failed_recently(address: str) -> bool:
+    """La ultima orden por Bluetooth a esta bateria no llego, y hace poco."""
+    at = _order_failed_at.get(address)
+    return at is not None and time.monotonic() - at < ORDER_FAILED_SECONDS
 
 
 def _lock_for(address: str) -> threading.Lock:
@@ -144,6 +186,7 @@ def get_state(address: str, user_id: str, *, fresh: bool = False) -> dict | None
         return state
 
 
+@_note_order
 def set_charging_task(
     address: str, user_id: str,
     enable: bool | None = None, power_limit_w: float | None = None, target_soc: float | None = None,
@@ -159,6 +202,7 @@ def set_charging_task(
     return bool(resp and resp.get("ok"))
 
 
+@_note_order
 def set_discharging_task(
     address: str, user_id: str, enable: bool | None = None, power_limit_w: float | None = None,
 ) -> bool:
@@ -175,6 +219,7 @@ def set_discharging_task(
 # en Battery-Orchestrator-BLE-Bridge, vendorizado de rabits/ha-ef-ble) —
 # mismo patron de servicio HA que los dos de arriba. Requieren que el
 # puente tenga registrados los servicios correspondientes (ver ese repo).
+@_note_order
 def set_base_load(address: str, user_id: str, watts: float) -> bool:
     """Carga base que entrega la unidad en modo semiautomatico (puente >= 0.5.0)
     -- la usa el seguimiento de carga (load_follower.py), que hace de contador."""

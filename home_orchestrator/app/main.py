@@ -4,6 +4,7 @@ import json
 import math
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -17,11 +18,14 @@ import battery_exec
 import load_follower
 import capacity_store
 import climate_link
+import device_registry
 import config_store
+import energy_budget
 import cycle_planner
 import deferrable_exec
 import deferrable_scheduler
 import deferrable_store
+import efficiency_store
 import ecoflow_ble
 import ecoflow_cloud
 import ecoflow_login
@@ -29,6 +33,7 @@ import forecast_store
 import grafana_sync
 import grid_energy_store
 import grid_flow
+import internet_failover
 import ha_client
 import ha_statistics
 import json_store
@@ -40,6 +45,7 @@ import pv_source
 import savings_store
 import energy_mqtt
 import outlet_energy_store
+import power_reserve
 import solar_energy_store
 import tariff_source
 
@@ -146,12 +152,26 @@ ANOMALY_NOTIFICATION_ID = "battery_orchestrator_anomaly"
 # vez (para no dejar al resto de HA sin dato ninguno mientras arranca).
 _PROCESS_START_MONOTONIC = time.monotonic()
 SKIPPED_BATTERY_GRACE_SECONDS = 60
+# Ultimo SOC bueno de cada bateria {id: (soc_pct, monotonic)}: si una bateria no
+# responde en un ciclo se sigue CONTANDO su energia en el plan (no se le mandan
+# ordenes) mientras el dato tenga menos de esto. BUG REAL (11-dic): al omitir la
+# STREAM Ultra X (3,84 kWh) desaparecia su energia del total, el plan creia no
+# llegar a la reserva de la punta y ponia a cargar las otras tres a 3,6 kW; al
+# volver la Ultra X paraba -- 8 cambios en 50 min y el SOC publicado saltando.
+PLANNING_SOC_MAX_AGE_SECONDS = 900
+_last_good_soc: dict[str, tuple[float, float]] = {}
+_last_cache_soc_log = 0.0
 PUBLISH_MIN_INTERVAL_SECONDS = 0
 # Se publica en cuanto el valor cambia (decision del usuario, 3-nov: "segun
 # obtenemos datos nuevos"); un valor IGUAL al ultimo publicado solo se reenvia
 # cada PUBLISH_HEARTBEAT_SECONDS, para que la entidad reaparezca sola tras un
 # reinicio de HA (un estado creado por REST no sobrevive al reinicio).
 PUBLISH_HEARTBEAT_SECONDS = 300
+# Medido el 28-dic: los enchufes de las baterias mandaban ~8.500 lecturas por hora a
+# HA (casi la mitad de todo lo de Energy) por bailar unos vatios. Los cambios de menos de
+# OUTLET_MIN_CHANGE_W se publican como mucho cada SMALL_CHANGE_SECONDS.
+OUTLET_MIN_CHANGE_W = 25
+SMALL_CHANGE_SECONDS = 10
 _last_published_at: dict[str, float] = {}
 _last_published_value: dict[str, tuple] = {}
 # Ciclo de fondo y peticiones API (p.ej. un recalculo manual que tambien
@@ -162,7 +182,8 @@ _publish_lock = threading.Lock()
 
 
 def _publish_sensor_throttled(entity_id: str, state, attributes: dict,
-                               min_interval: float = PUBLISH_MIN_INTERVAL_SECONDS, mqtt: bool = False) -> None:
+                               min_interval: float = PUBLISH_MIN_INTERVAL_SECONDS, mqtt: bool = False,
+                               min_change: float = 0.0) -> None:
     """Publica un sensor a HA, como mucho una vez cada `min_interval`.
 
     CADA sensor es independiente. Antes esta funcion dejaba escapar la
@@ -187,6 +208,12 @@ def _publish_sensor_throttled(entity_id: str, state, attributes: dict,
         if last is not None and (now_ts - last) < min_interval:
             return
         value = (state, json.dumps(attributes, sort_keys=True, default=str))
+        if min_change and last is not None and (now_ts - last) < SMALL_CHANGE_SECONDS:
+            prev = _last_published_value.get(entity_id)
+            # Un cambio pequeño espera; encenderse o apagarse del todo, no.
+            if prev is not None and prev[1] == value[1] and abs(state - prev[0]) < min_change \
+                    and bool(state) == bool(prev[0]):
+                return
         if (last is not None and _last_published_value.get(entity_id) == value
                 and (now_ts - last) < PUBLISH_HEARTBEAT_SECONDS):
             return
@@ -211,10 +238,15 @@ CLIMATE_SPLIT_PATH = os.environ.get("CLIMATE_SPLIT_PATH", "/data/climate_split.j
 # de Climate: hace falta para quitar del historico la calefaccion de otros dias
 # (si no, se contaria dos veces).
 CLIMATE_SPLIT_MIN_DAYS = 3
+# Hasta aqui el historico de climatizacion contaba 400-600 W fantasma por aire en
+# reposo (habia horas con mas climatizacion que consumo total de la casa). Restarlo
+# dejaria la base por los suelos y a Energy sin reserva: no se usa hasta que todos
+# los dias que se promedian sean posteriores (12-dic).
+CLIMATE_SPLIT_CLEAN_SINCE = "2026-12-11T16:00:00"
 
 
 def _apply_climate_forecast(cfg: dict, load_forecast: list[float], climate_live: dict, horizon: int,
-                            history_days: int, now: datetime) -> tuple[list[float], list[float]]:
+                            history_days: int, now: datetime, base_forecast=None) -> tuple[list[float], list[float]]:
     """Previsión de consumo = (historico SIN climatizacion) + (lo que Climate
     preve gastar cada hora). Decision del usuario (4-nov): con frio, Energy
     guardaba la reserva de un dia normal. Devuelve (previsión, base sin
@@ -231,17 +263,27 @@ def _apply_climate_forecast(cfg: dict, load_forecast: list[float], climate_live:
     if not split.get("since"):
         split = {"since": now.isoformat()}
         json_store.save(CLIMATE_SPLIT_PATH, split)
+    min_days = CLIMATE_SPLIT_MIN_DAYS
+    if str(split["since"]) < CLIMATE_SPLIT_CLEAN_SINCE:
+        split = {"since": CLIMATE_SPLIT_CLEAN_SINCE, "full_window": True}
+        json_store.save(CLIMATE_SPLIT_PATH, split)
+    if split.get("full_window"):
+        min_days = max(min_days, history_days)
     try:
         days = (now - datetime.fromisoformat(split["since"])).total_seconds() / 86400
     except (TypeError, ValueError):
         days = 0.0
     forecast = climate_live.get("heat_forecast")
-    if days < CLIMATE_SPLIT_MIN_DAYS or not forecast:
+    if days < min_days or not forecast:
         return load_forecast, load_forecast
-    past = ha_client.hourly_average_forecast(CLIMATE_POWER_SENSOR, horizon, history_days, default=0.0)
-    base = [max(0.0, load_forecast[i] - (past[i] if i < len(past) else 0.0)) for i in range(len(load_forecast))]
-    combined = [base[i] + (forecast[i] if i < len(forecast) else (past[i] if i < len(past) else 0.0))
-                for i in range(len(base))]
+    if base_forecast is None:
+        return load_forecast, load_forecast
+    # BUG (12-dic, antes de que llegara a usarse): se restaba la mediana de la
+    # climatizacion a la mediana del consumo. Con aires que van a ratos esas dos
+    # medianas no son del mismo dia (ver ha_client._combined_forecast): se resta
+    # dia a dia. Donde Climate no llega a prever, el consumo tipico completo.
+    base = base_forecast()
+    combined = [base[i] + forecast[i] if i < len(forecast) else load_forecast[i] for i in range(len(load_forecast))]
     return combined, base
 
 
@@ -269,12 +311,23 @@ _last_logged: dict[str, tuple[tuple, float]] = {}
 _LOG_VOLATILE_SUFFIX = " [misma orden ya enviada hace poco, omitida]"
 
 
+# Cambios solo de CIFRAS (la potencia de carga se ajusta unos vatios casi cada
+# ciclo, el SOC una decima): una linea por bateria cada 2 s toda la noche.
+LOG_NUMBERS_ONLY_SECONDS = 60
+_LOG_NUMBERS = re.compile(r"\d+(?:\.\d+)?(?= ?(?:W|%))")
+
+
 def _log_lines_if_changed(group: str, lines: list[str]) -> None:
     signature = tuple(line.replace(_LOG_VOLATILE_SUFFIX, "") for line in lines)
     now_ts = time.time()
     last = _last_logged.get(group)
-    if last is not None and last[0] == signature and (now_ts - last[1]) < LOG_HEARTBEAT_SECONDS:
-        return
+    if last is not None:
+        age = now_ts - last[1]
+        if last[0] == signature and age < LOG_HEARTBEAT_SECONDS:
+            return
+        if age < LOG_NUMBERS_ONLY_SECONDS and (
+                [_LOG_NUMBERS.sub("#", x) for x in last[0]] == [_LOG_NUMBERS.sub("#", x) for x in signature]):
+            return
     _last_logged[group] = (signature, now_ts)
     for line in lines:
         log.info(line)
@@ -477,7 +530,7 @@ def _plausible_power_w(
     para el log (qué sensor/batería era), no cambia el comportamiento."""
     if value is None:
         return None
-    if abs(value) > ceiling_w:
+    if not abs(value) <= ceiling_w:   # asi tambien cae un nan
         log.warning(
             f"Lectura de potencia descartada por inverosímil ({context}): "
             f"{value} W (techo {ceiling_w} W) -- se trata como sensor sin dato este ciclo"
@@ -622,6 +675,17 @@ def _net_grid_now_w(cfg: dict, label: str = "net_grid_sensor") -> float | None:
     if meter is not None:
         return _plausible_power_w(meter, f"{label} (contador directo)")
     return _plausible_power_w(ha_client.get_numeric_state(cfg.get("net_grid_sensor"), default=None), label)
+
+
+def _read_for_reserve() -> dict:
+    cfg = config_store.load_config()
+    charge_w, _discharge_w, ok = _live_battery_charge_discharge_w(cfg["batteries"], cfg)
+    return {"contracted_w": float(cfg["general"].get("contracted_power_w") or 0),
+            "grid_w": _net_grid_now_w(cfg), "charge_w": charge_w if ok else 0.0,
+            "grid_charging": _charge_source_now == "grid"}
+
+
+_power_reserve = power_reserve.PowerReserve(_read_for_reserve, lambda: _reactive_trigger.trigger())
 
 
 def _live_export_w(cfg: dict, known_net_grid_w: float | None = None) -> float | None:
@@ -975,6 +1039,7 @@ SIN_ACUMULAR_AVISO_SEGUNDOS = 900
 
 def run_cycle():
     """Un ciclo completo: leer estado, planificar, repartir, ejecutar."""
+    global _energy_budget
     cfg = config_store.load_config()
     # Cada vuelta (periodica o reactiva) refresca que sensores le interesa
     # escuchar al WebSocket -- baterias/sensores pueden cambiar en caliente
@@ -1075,8 +1140,9 @@ def run_cycle():
     battery_power_sensor = "sensor.battery_orchestrator_power" if batteries_cfg else None
 
     if load_sensor_mode == "combined" and net_grid_sensor:
-        load_forecast = ha_client.true_load_forecast_from_grid(
-            net_grid_sensor, solar_sensors_for_load, horizon, days=history_days,
+        _forecast_fn, _forecast_sensor = ha_client.true_load_forecast_from_grid, net_grid_sensor
+        load_forecast = _forecast_fn(
+            _forecast_sensor, solar_sensors_for_load, horizon, days=history_days,
             battery_power_sensor=battery_power_sensor,
         )
         net_grid_now_w = _net_grid_now_w(cfg)
@@ -1085,8 +1151,9 @@ def run_cycle():
         else:
             live_base_load_w = None
     elif load_sensor:
-        load_forecast = ha_client.true_load_forecast(
-            load_sensor, solar_sensors_for_load, horizon, days=history_days,
+        _forecast_fn, _forecast_sensor = ha_client.true_load_forecast, load_sensor
+        load_forecast = _forecast_fn(
+            _forecast_sensor, solar_sensors_for_load, horizon, days=history_days,
             battery_power_sensor=battery_power_sensor,
         )
         # Lectura en vivo del consumo base, UNA sola vez por ciclo — se
@@ -1095,6 +1162,7 @@ def run_cycle():
         # abajo, en vez de pedirsela dos veces a Home Assistant.
         live_base_load_w = ha_client.get_numeric_state(load_sensor, default=None)
     else:
+        _forecast_fn = _forecast_sensor = None
         load_forecast = [300.0] * horizon
         live_base_load_w = None
 
@@ -1122,7 +1190,10 @@ def run_cycle():
     # dias (ver `_apply_climate_forecast`). `base_load_forecast` = la casa SIN
     # climatizacion (para el detector de anomalias, que ya suma la de ahora).
     load_forecast, base_load_forecast = _apply_climate_forecast(
-        cfg, load_forecast, climate_live, horizon, history_days, now)
+        cfg, load_forecast, climate_live, horizon, history_days, now,
+        base_forecast=None if _forecast_fn is None else lambda: _forecast_fn(
+            _forecast_sensor, solar_sensors_for_load, horizon, days=history_days,
+            battery_power_sensor=battery_power_sensor, subtract_sensor=CLIMATE_POWER_SENSOR))
 
     # Señal para quien quiera coordinarse con el precio/sol de la casa (hoy,
     # Climate Orchestrator) SIN que haga falta declarar nada a mano en
@@ -1159,6 +1230,9 @@ def run_cycle():
                 "dt": (now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=i)).isoformat(),
                 "price": prices_tiers[i][0], "tier": prices_tiers[i][1],
                 "solar_surplus_w": round(max(0.0, pv_forecast[i] - load_forecast[i])),
+                # Lo que esa hora saldra de la red segun el plan (None = aun sin plan).
+                "uncovered_w": _energy_budget["uncovered"].get(
+                    now.replace(minute=0, second=0, microsecond=0, tzinfo=None) + timedelta(hours=i)),
             }
             for i in range(horizon)
         ]
@@ -1216,6 +1290,11 @@ def run_cycle():
         battery_discharge_headroom_now_w = (
             max(0.0, max_discharge_w_all - live_discharge_w) if live_battery_data_ok else None
         )
+        # Cargando o en reserva las baterias NO cubren nada, por mucha potencia
+        # que tengan (12-dic: Climate creia cubiertas las zonas a las 2 de la
+        # mañana, con las cuatro cargando de la red).
+        if battery_discharge_headroom_now_w is not None and _energy_budget["discharging"] is False and live_discharge_w < 50:
+            battery_discharge_headroom_now_w = 0.0
         _publish_sensor_throttled(
             "sensor.battery_orchestrator_grid_signal",
             price_now,
@@ -1227,6 +1306,9 @@ def run_cycle():
                     round(battery_discharge_headroom_now_w) if battery_discharge_headroom_now_w is not None else None
                 ),
                 "contracted_headroom_w": round(headroom_w) if headroom_w is not None else None,
+                "energy_budget_severity": _energy_budget["severity"],
+                "energy_budget_level": _energy_budget["level"],
+                "energy_budget_until": _energy_budget["until"],
                 "forecast": forecast,
                 # Sensor general de consumo de la casa YA declarado aqui
                 # (ver "Consumo de la casa" en Configuración) — se publica
@@ -1265,6 +1347,26 @@ def run_cycle():
                                  error="Ninguna bateria tiene el sensor de SOC disponible ahora mismo.")
         return
 
+    # Planificacion con el ultimo SOC conocido de las omitidas (ver
+    # PLANNING_SOC_MAX_AGE_SECONDS). La EJECUCION sigue usando `socs` (solo las
+    # que responden ahora): a una bateria sin dato no se le manda nada.
+    _now_mono = time.monotonic()
+    for b in usable_batteries:
+        _last_good_soc[b.id] = (socs[b.id], _now_mono)
+    planning_socs = dict(socs)
+    planning_from_cache = []
+    for b in batteries:
+        if socs[b.id] is None and b.id in _last_good_soc:
+            soc_prev, ts_prev = _last_good_soc[b.id]
+            if _now_mono - ts_prev <= PLANNING_SOC_MAX_AGE_SECONDS:
+                planning_socs[b.id] = soc_prev
+                planning_from_cache.append(f"{b.name} ({soc_prev:.0f}% de hace {int(_now_mono - ts_prev)} s)")
+    planning_batteries = [b for b in batteries if planning_socs[b.id] is not None]
+    global _last_cache_soc_log
+    if planning_from_cache and _now_mono - _last_cache_soc_log >= 60:
+        _last_cache_soc_log = _now_mono
+        log.info("Plan con el ultimo SOC conocido (sin ordenes este ciclo): %s", ", ".join(planning_from_cache))
+
     # La decision en si (agregados de capacidad/SOC, modo de prioridad,
     # colchon de reserva y `scheduler.build_plan`) vive en cycle_planner.py
     # como funcion pura, para ejecutar el MISMO codigo en las simulaciones.
@@ -1272,7 +1374,11 @@ def run_cycle():
     # anomalias (compara precisamente lo medido con lo previsto).
     planning_load = cycle_planner.load_with_live_now(
         load_forecast, _live_load_smoother.update(time.time(), live_total_load_w))
-    _dec = cycle_planner.decide(now, cfg["general"], usable_batteries, socs, pv_forecast, planning_load, prices_tiers)
+    # Eficiencia de ida y vuelta APRENDIDA (efficiency_store), no el 88 % fijo.
+    _general_plan = dict(cfg["general"])
+    _general_plan["_roundtrip_eff"] = efficiency_store.system_roundtrip(
+        [(_stable_battery_key(b), b.capacity_wh) for b in planning_batteries])
+    _dec = cycle_planner.decide(now, _general_plan, planning_batteries, planning_socs, pv_forecast, planning_load, prices_tiers)
     plan, reserve_wh = _dec.plan, _dec.reserve_wh
     total_capacity_wh, current_soc_wh, current_soc_pct = _dec.total_capacity_wh, _dec.current_soc_wh, _dec.current_soc_pct
 
@@ -1316,13 +1422,20 @@ def run_cycle():
 
         deferrable_log_lines, deferrable_live_power, deferrable_expected_now_w, just_done_once = deferrable_exec.execute(
             deferrable_loads_cfg, deferrable_schedules, now,
-            live_surplus_w=live_surplus_w, dry_run=dry_run,
+            live_surplus_w=live_surplus_w, dry_run=dry_run, room_ready=_power_reserve.ready,
         )
         _log_lines_if_changed("deferrable", deferrable_log_lines)
         for load_id in just_done_once:
             config_store.update_deferrable_load(cfg, load_id, {"done": True})
 
     now_hp = plan[0]
+    budget = energy_budget.compute(plan)
+    if budget["level"] != _energy_budget["level"]:
+        log.info("Energia hasta la proxima hora barata: %s (falta el %.0f %%) -- Climate se adapta",
+                 budget["level"], budget["severity"] * 100)
+    _energy_budget = {**budget, "discharging": now_hp.discharge_w > 0,
+                      "uncovered": {hp.dt.replace(minute=0, second=0, microsecond=0, tzinfo=None): round(energy_budget.uncovered_w(hp), -1)
+                                    for hp in plan}}
     global _charge_source_now
     _charge_source_now = now_hp.charge_source if now_hp.charge_w > 0 else None
 
@@ -1347,13 +1460,20 @@ def run_cycle():
     ac_charge_w = cycle_planner.ac_charge_for_now(now_hp, hybrid_pv_now_w)
     # Con carga desde red, la importacion total no debe pasar de la potencia
     # contratada aunque el consumo REAL (no el previsto) suba de golpe.
+    # Mas lo reservado por quien esta a punto de encender algo (power_reserve.py).
+    grid_for_cap_w = net_grid_now_w if net_grid_now_w is not None else live_base_load_w
+    if grid_for_cap_w is not None:
+        grid_for_cap_w += _power_reserve.pending_w(
+            grid_for_cap_w - (live_charge_w if live_battery_data_ok else 0.0))
     ac_charge_w = cycle_planner.cap_grid_charge_for_contract(
         ac_charge_w, now_hp.charge_source, float(cfg["general"].get("contracted_power_w") or 0),
-        net_grid_now_w if net_grid_now_w is not None else live_base_load_w,
+        grid_for_cap_w,
         live_charge_w if live_battery_data_ok else None,
     )
     distribution = battery_exec.plan_distribution(
-        batteries, ac_charge_w, now_hp.discharge_w, pv_surplus_w=pv_surplus_now, socs=socs
+        batteries, ac_charge_w, now_hp.discharge_w, pv_surplus_w=pv_surplus_now, socs=socs,
+        grid_charge=now_hp.charge_source == "grid",
+        hours_left=next((i - now.minute / 60 for i, hp in enumerate(plan) if i and hp.tier != now_hp.tier), None),
     )
     # Bateria en prueba de seguimiento de carga: el ciclo no le manda nada (sus
     # tareas y su carga base las gestiona load_follower mientras dure).
@@ -1377,8 +1497,36 @@ def run_cycle():
     if solar_charging:
         distribution = {**distribution, "per_battery": [e for e in distribution["per_battery"]
                                                         if e["id"] not in solar_charging]}
+    # Las que estan cubriendo un pico por encima del contratado (fuera de la
+    # descarga planificada) tampoco: "sin accion" o una carga minima les pondria
+    # el limite de descarga a 0 W a media cobertura (22-dic: 220 s a 5-6 kW).
+    # (Al acabar una descarga planificada no: ahi manda ya el plan.)
+    with _state_lock:
+        previous_action = (_last_status.get("distribution") or {}).get("action")
+    covering = _load_follow_covering_ids(cfg) if "discharge" not in (distribution["action"], previous_action) else set()
+    if covering:
+        distribution = {**distribution, "per_battery": [e for e in distribution["per_battery"]
+                                                        if e["id"] not in covering]}
+    # Ni la que el seguimiento ha cortado porque no acepta ordenes y vertia: repetirle
+    # la descarga le devolvia el limite y volvia a verter.
+    muted = _load_follow_muted_ids(cfg) if distribution["action"] == "discharge" else set()
+    if muted:
+        # En standby (carga fuera, descarga a 0 W) y no sin orden: puede haberse
+        # quedado cargando con excedente, y solo se la para por la nube.
+        distribution = {**distribution, "per_battery": [
+            {**e, "enabled": False, "power_w": 0, "note": "no acepta ordenes"} if e["id"] in muted else e
+            for e in distribution["per_battery"]]}
     log_lines = battery_exec.execute(batteries, distribution, dry_run=dry_run,
-                                     semi_hold_ids=_semi_hold_ids(cfg))
+                                     semi_hold_ids=_semi_hold_ids(cfg),
+                                     bypass_ids=_outlet_bypass_ids(cfg) if now_hp.tier != "punta" else frozenset())
+    if not dry_run:
+        _load_follow_forget_prepared(cfg, distribution["per_battery"])
+    for b in batteries:
+        if b.id in covering:
+            log_lines.append(f"[{b.name}] cubriendo un pico por encima de la potencia contratada (la lleva el seguimiento, no el plan)")
+    for b in batteries:
+        if b.id in muted:
+            log_lines.append(f"[{b.name}] no acepta ordenes por Bluetooth: en standby hasta que responda")
     for b in batteries:
         if b.id in solar_charging:
             log_lines.append(f"[{b.name}] cargando con excedente solar (la lleva el seguimiento, no el plan)")
@@ -1679,6 +1827,7 @@ def run_cycle():
     global _energy_accumulate_last_ts
     now_ts = time.time()
     if _energy_accumulate_last_ts is not None:
+        data_gap = (now_ts - _energy_accumulate_last_ts) > ENERGY_ACCUMULATE_MAX_GAP_SECONDS
         elapsed_h = min(now_ts - _energy_accumulate_last_ts, ENERGY_ACCUMULATE_MAX_GAP_SECONDS) / 3600
         if elapsed_h > 0:
             live_now = _live_battery_totals(cfg)
@@ -1686,6 +1835,17 @@ def run_cycle():
             acumulado_algo = False
             for b in batteries:
                 entry = live_by_id.get(b.id)
+                # Eficiencia real por el lado de alterna (ver efficiency_store):
+                # tambien en reposo, que es donde se ve su consumo propio.
+                if b.source == "ecoflow":
+                    try:
+                        grid_w = entry.get("grid_w") if entry else None
+                        ac_flow = None if grid_w is None else float(grid_w) + float(entry.get("outlets_w") or 0.0)
+                        pv_in = sum(_ecoflow_pv_channels_state(cfg, b.id).values()) if ac_flow is not None else 0.0
+                        efficiency_store.update(_stable_battery_key(b), b.name, socs.get(b.id), ac_flow,
+                                                pv_in, elapsed_h, b.capacity_wh, data_gap, now_ts=now_ts)
+                    except Exception:
+                        log.exception("Eficiencia: fallo al medir %s", b.name)
                 net_power = entry.get("net_power_w") if entry else None
                 if net_power is None:
                     continue
@@ -1695,15 +1855,16 @@ def run_cycle():
                 # el aviso cada 15 min durante la noche.
                 acumulado_algo = True
                 wh = abs(net_power) * elapsed_h
-                if wh <= 0:
-                    continue
                 key = _stable_battery_key(b)
+                if wh <= 0:
+                    capacity_store.seen(key, now_ts)
+                    continue
                 action = "charge" if net_power > 0 else "discharge"
                 if action == "charge":
                     lifetime_store.accumulate(key, b.name, charged_wh=wh, discharged_wh=0, legacy_id=b.id)
                 else:
                     lifetime_store.accumulate(key, b.name, charged_wh=0, discharged_wh=wh, legacy_id=b.id)
-                capacity_store.update(key, b.name, socs.get(b.id), action, wh, declared_capacity_wh=b.capacity_wh, legacy_id=b.id)
+                capacity_store.update(key, b.name, socs.get(b.id), action, wh, declared_capacity_wh=b.capacity_wh, legacy_id=b.id, now_ts=now_ts)
             # BUG REAL, confirmado contra la instalacion del usuario: si NINGUNA
             # bateria aporta potencia, este bucle no acumula nada y se va sin
             # decir ni pio. Los sensores de energia cargada/descargada se
@@ -1965,6 +2126,7 @@ def run_cycle():
             deferrable_loads=deferrable_status,
             soc_forecast=soc_forecast,
             climate_orchestrator=climate_live,
+            lighting=_read_lighting_power(),
             error=None,
         )
 
@@ -2050,6 +2212,16 @@ HEAT_PUMP_MAX_GAP_SECONDS = 600   # el ciclo de planificacion puede tardar minut
 _heat_pump_last: tuple[float, float] | None = None   # (ts, vatios) de la lectura anterior
 
 
+def _read_lighting_power() -> dict:
+    """Consumo de las luces por zona, directo del plugin Lighting (sin HA)."""
+    try:
+        reader = getattr(device_registry.get_provider("lighting"), "lighting_power", None)
+        return reader() if reader else {"total_w": 0.0, "zones": []}
+    except Exception:
+        log.debug("Sin consumo de iluminacion", exc_info=True)
+        return {"total_w": 0.0, "zones": []}
+
+
 def _publish_heat_pump_sensors(watts: float, now_ts: float | None = None) -> None:
     """"Aires (estimado)": lo que gastan los aires sin medidor propio, segun lo
     que Climate APRENDE comparando el consumo de la casa al arrancar, entrar y
@@ -2104,7 +2276,7 @@ def _publish_outlet_sensors(battery_live: list[dict], now_ts: float | None = Non
                 f"sensor.battery_orchestrator_outlet_{slug}", round(watts),
                 {"device_class": "power", "state_class": "measurement",
                  "unit_of_measurement": "W", "friendly_name": name},
-                mqtt=True,
+                mqtt=True, min_change=OUTLET_MIN_CHANGE_W,
             )
             last = _outlet_last_ts.get(slug)
             _outlet_last_ts[slug] = now_ts
@@ -2680,6 +2852,22 @@ def _ecoflow_outlet_w(state: dict | None, fields: tuple[str, ...]) -> float | No
     return sum(values) if values else None
 
 
+_soc_last_seen: dict[str, tuple[float, float]] = {}   # id -> (SOC, reloj monotonico)
+
+
+def _soc_for_average(battery_id: str, soc: float | None) -> float | None:
+    """SOC de una bateria para la media del conjunto: si ahora no responde, el
+    ultimo conocido (PLANNING_SOC_MAX_AGE_SECONDS, como el planificador). BUG
+    REAL (11-dic, 14:41-15:08): con una unidad cayendose a ratos, la media se
+    hacia solo con las demas y el SOC publicado saltaba 60 <-> 66 % sin parar."""
+    now = time.monotonic()
+    if soc is not None:
+        _soc_last_seen[battery_id] = (soc, now)
+        return soc
+    seen = _soc_last_seen.get(battery_id)
+    return seen[0] if seen is not None and now - seen[1] <= PLANNING_SOC_MAX_AGE_SECONDS else None
+
+
 def _live_battery_totals(cfg: dict, *, fresh: bool = False) -> dict:
     """
     Estado de baterias medido AHORA MISMO (sin previsión ni planificacion)
@@ -2719,6 +2907,7 @@ def _live_battery_totals(cfg: dict, *, fresh: bool = False) -> dict:
     for b in cfg["batteries"]:
         source = b.get("source") or "ha"
         group_power = None
+        grid_raw = None     # puerto de alterna de la unidad tal cual (+ entrega), ver efficiency_store
 
         if source == "ecoflow":
             # El SOC es siempre por unidad (`battery_level_main` por BLE,
@@ -2784,6 +2973,7 @@ def _live_battery_totals(cfg: dict, *, fresh: bool = False) -> dict:
                         # Ultra X descargando grid_power +1157 W con la bateria a -1198 W.
                         if state.get("grid_power") is not None:
                             net_power = -float(state["grid_power"])
+                            grid_raw = float(state["grid_power"])
                             ecoflow_source = ecoflow_source or "bluetooth"
                             outlets_w = _ecoflow_outlet_w(state, _ECOFLOW_OUTLET_FIELDS_BLE)
                             outlets_each = _ecoflow_outlets_each_w(state, _ECOFLOW_OUTLET_FIELDS_BLE)
@@ -2845,6 +3035,7 @@ def _live_battery_totals(cfg: dict, *, fresh: bool = False) -> dict:
                         own_state = client.get_live_state(sn, required_fields=("gridConnectionPower",)) if client else None
                         if own_state and own_state.get("gridConnectionPower") is not None:
                             net_power = -float(own_state["gridConnectionPower"])
+                            grid_raw = float(own_state["gridConnectionPower"])
                             ecoflow_source = ecoflow_source or "cloud"
                             outlets_w = _ecoflow_outlet_w(own_state, _ECOFLOW_OUTLET_FIELDS_CLOUD)
                             outlets_each = _ecoflow_outlets_each_w(own_state, _ECOFLOW_OUTLET_FIELDS_CLOUD)
@@ -2903,6 +3094,7 @@ def _live_battery_totals(cfg: dict, *, fresh: bool = False) -> dict:
             "id": b["id"], "name": b["name"], "soc_pct": soc, "power_w": power, "net_power_w": net_power,
             "outlets_w": round(outlets_w, 1) if source == "ecoflow" and outlets_w is not None else None,
             "outlets_each_w": dict(outlets_each) if source == "ecoflow" else {},
+            "grid_w": grid_raw if source == "ecoflow" else None,
             "ecoflow_source": ecoflow_source if source == "ecoflow" else None,
         })
         # Para el TOTAL del sistema, una bateria EcoFlow aporta `group_power`
@@ -2920,10 +3112,11 @@ def _live_battery_totals(cfg: dict, *, fresh: bool = False) -> dict:
                 live_charge_w += contribution
             else:
                 live_discharge_w += abs(contribution)
-        if soc is not None:
+        soc_for_average = _soc_for_average(b["id"], soc)
+        if soc_for_average is not None:
             cap = float(b.get("capacity_wh", 0))
             total_capacity_wh += cap
-            current_soc_wh += soc / 100 * cap
+            current_soc_wh += soc_for_average / 100 * cap
     current_soc_pct = round(100 * current_soc_wh / total_capacity_wh, 1) if total_capacity_wh else None
 
     return {
@@ -3769,6 +3962,13 @@ def _semi_hold_ids(cfg: dict) -> set[str]:
     return out
 
 
+def _outlet_bypass_ids(cfg: dict) -> set[str]:
+    """EcoFlow con algo enchufado a sus salidas (han medido consumo alguna vez): fuera de
+    punta y sin nada que hacer, sus enchufes van de la red (ver `battery_exec.execute`)."""
+    used = {k.rsplit("_", 1)[0] for k in (json_store.load(outlet_energy_store.OUTLET_ENERGY_PATH) or {})}
+    return {b["id"] for b in cfg.get("batteries") or [] if b.get("source") == "ecoflow" and b["id"] in used}
+
+
 def _hours_until_valle(now: datetime | None = None) -> float:
     """Horas hasta que empiece el proximo tramo valle segun el plan (0 si ya es
     valle o no hay plan)."""
@@ -3785,6 +3985,9 @@ def _hours_until_valle(now: datetime | None = None) -> float:
         if p.get("tier") == "valle":
             return max(0.0, (start - now).total_seconds() / 3600)
     return 0.0
+
+
+LOAD_FOLLOW_READING_MAX_AGE_SECONDS = 10
 
 
 def _load_follow_context() -> dict:
@@ -3833,12 +4036,23 @@ def _load_follow_context() -> dict:
         declared = [float(u.get("max_discharge_w", 1200)) for u in g["units"]]
         cap = float(g["out_max"]) if g["out_max"] else max(declared)
         own_state = ecoflow_ble.get_state(main["ecoflow_ble_address"], user_id) or {}
-        own_charging_w += max(0.0, float(own_state.get("battery_power") or 0))
+        # Si su ultima lectura fallo, lo guardado ya no se da por bueno: 28-dic,
+        # simulado, la bateria que se quedo muda cargando descontaba 375 W durante
+        # 3 minutos y las demas cubrian de menos lo que pasaba del contratado. No por
+        # antiguedad: se leen en serie y una muda retrasa hasta 40 s a las sanas.
+        if not ecoflow_ble.last_read_failed(main["ecoflow_ble_address"]):
+            own_charging_w += max(0.0, float(own_state.get("battery_power") or 0))
         charge_declared = sum(float(u.get("max_charge_w", 1200)) for u in g["units"])
         max_charge = min(float(g["in_max"]), charge_declared) if g["in_max"] else charge_declared
-        grid_w = own_state.get("grid_power")
+        # Una lectura de hace rato no dice si entrega: 28-dic (simulado), la que no se dejaba
+        # leer pero obedecia se apartaba 10 min por "no entregar nada". Sin dato, no se juzga.
+        fresh = ecoflow_ble.state_age(main["ecoflow_ble_address"]) <= LOAD_FOLLOW_READING_MAX_AGE_SECONDS
+        grid_w = own_state.get("grid_power") if fresh else None
+        _eff_ident = main.get("ecoflow_sn") or main.get("ecoflow_ble_address")
+        _rt = efficiency_store.roundtrip(f"ecoflow:{_eff_ident}") if _eff_ident else None
         followers.append({"id": main["id"], "max_w": min(cap, sum(declared)), "available_wh": g["available_wh"],
                           "outlet_drain_wh": g.get("outlet_drain_wh", 0.0),
+                          "roundtrip": _rt if _rt is not None else efficiency_store.DEFAULT_ROUNDTRIP,
                           "headroom_wh": g["headroom_wh"], "max_charge_w": max_charge,
                           "grid_w": float(grid_w) if grid_w is not None else None,
                           "outlets_w": _ecoflow_outlet_w(own_state, _ECOFLOW_OUTLET_FIELDS_BLE) or 0.0,
@@ -3913,6 +4127,9 @@ def _load_follow_context() -> dict:
 # Origen de la carga planificada esta hora ("grid"/"solar"/None): con carga de
 # red planificada el seguimiento no toca el limite de carga (lo fija el plan).
 _charge_source_now: str | None = None
+# Presupuesto de energia del ultimo ciclo (energy_budget.py): va en la señal que
+# lee Climate, que se publica antes de rehacer el plan.
+_energy_budget: dict = {"severity": 0.0, "level": "sin datos", "until": None, "discharging": None, "uncovered": {}}
 
 _load_follow_prepared: set[str] = set()
 # Cuando se preparo cada equipo: la comprobacion periodica (cache BLE, hasta 10 s
@@ -3920,6 +4137,51 @@ _load_follow_prepared: set[str] = set()
 # las tareas de antes y lo preparaba dos veces.
 _load_follow_prepared_at: dict[str, float] = {}
 LOAD_FOLLOW_ENSURE_GRACE_SECONDS = 15
+
+
+def _load_follow_group_ids(cfg: dict, b: dict) -> list[str]:
+    """Las unidades del grupo de esta bateria (comparten tareas y limite)."""
+    group = b.get("ecoflow_main_sn") or b["id"]
+    return [u["id"] for u in cfg.get("batteries") or [] if (u.get("ecoflow_main_sn") or u["id"]) == group]
+
+
+def _load_follow_covering_ids(cfg: dict) -> set[str]:
+    """Baterias (con todo su grupo) a las que el seguimiento pide potencia ahora."""
+    follower = globals().get("_load_follower")
+    current = dict(follower._current) if follower is not None else {}
+    out: set[str] = set()
+    for b in cfg.get("batteries") or []:
+        if current.get(b["id"], 0.0) > 0:
+            out.update(_load_follow_group_ids(cfg, b))
+    return out
+
+
+def _load_follow_muted_ids(cfg: dict) -> set[str]:
+    """Las cortadas por no aceptar ordenes (con su grupo), mientras sigan asi, y las
+    que tampoco las aceptan y tienen la descarga cerrada: abrirsela por la nube les
+    haria entregar la carga base vieja que tengan puesta, sin poder bajarsela."""
+    follower = globals().get("_load_follower")
+    cut = set(follower.cut_ids()) | (set(follower.mute_ids()) - _load_follow_prepared) if follower is not None else set()
+    return {uid for b in cfg.get("batteries") or [] if b["id"] in cut for uid in _load_follow_group_ids(cfg, b)}
+
+
+def _load_follow_forget_prepared(cfg: dict, entries: list[dict]) -> None:
+    """Las que el plan ha dejado sin poder descargar (limite a 0 W o cargando) ya
+    no estan preparadas. BUG REAL (22-dic 15:48): seguian contando como tales, se
+    les mandaba solo la carga base y con el limite a 0 W no entregaban nada, y
+    las comprobaciones no miraban el limite."""
+    by_id = {b["id"]: b for b in cfg.get("batteries") or []}
+    for e in entries:
+        # Y si la lleva el plan ya no esta cargando con excedente por cuenta del seguimiento.
+        _load_follow_charging.discard(e["id"])
+        signature = (battery_exec._last_command.get(e["id"]) or {}).get("signature") or ("",)
+        if signature[0] not in ("", "charge", "charge_hold"):
+            follower = globals().get("_load_follower")
+            if follower is not None:
+                follower.charge_stopped(e["id"])
+        if signature[0] not in ("discharge", "discharge_group") and e["id"] in by_id:
+            for uid in _load_follow_group_ids(cfg, by_id[e["id"]]):
+                _load_follow_prepared.discard(uid)
 
 
 def _load_follow_send(b: dict, watts: float) -> bool:
@@ -3954,30 +4216,50 @@ def _load_follow_prepare(b: dict) -> bool:
         return False
     _load_follow_prepared.add(b["id"])
     _load_follow_prepared_at[b["id"]] = time.time()
+    # Sus tareas ya no son las de la ultima orden del plan: que no la omita por repetida.
+    for uid in _load_follow_group_ids(cfg, b):
+        signature = (battery_exec._last_command.get(uid) or {}).get("signature") or ("",)
+        if signature[0] not in ("discharge", "discharge_group"):
+            battery_exec._last_command.pop(uid, None)
     log.info(f"[{b.get('name')}] seguimiento: carga desactivada y descarga activada")
     return True
+
+
+def _load_follow_limit_zero(state: dict) -> bool:
+    """El equipo tiene el limite de descarga a cero: con el no entrega nada."""
+    limit = state.get("discharging_power_limit")
+    return limit is not None and float(limit) < 10
 
 
 def _load_follow_ensure(b: dict) -> None:
     """Un equipo que tiene que descargar con la carga activada o sin la tarea de
     descarga (segun la cache BLE): se vuelve a preparar."""
-    if time.time() - _load_follow_prepared_at.get(b["id"], 0.0) < LOAD_FOLLOW_ENSURE_GRACE_SECONDS:
+    if b["id"] in _load_follow_prepared and \
+            time.time() - _load_follow_prepared_at.get(b["id"], 0.0) < LOAD_FOLLOW_ENSURE_GRACE_SECONDS:
         return
     cfg = config_store.load_config()
+    if b["id"] not in _load_follow_prepared:
+        try:                            # el plan le ha puesto el limite a 0 W mientras entregaba
+            _load_follow_prepare(b)
+        except Exception:
+            log.exception(f"[{b.get('name')}] fallo rehaciendo sus tareas")
+        return
     state = ecoflow_ble.get_state(b["ecoflow_ble_address"], cfg.get("ecoflow_user_id")) or {}
-    if state.get("charging_task_enabled") is False and state.get("discharging_task_enabled") is True:
+    if state.get("charging_task_enabled") is False and state.get("discharging_task_enabled") is True \
+            and not _load_follow_limit_zero(state):
         return
     if not state:
         return
     log.warning(f"[{b.get('name')}] seguimiento: tareas cambiadas por fuera (carga {state.get('charging_task_enabled')}, "
-                f"descarga {state.get('discharging_task_enabled')}) -- se vuelven a preparar")
+                f"descarga {state.get('discharging_task_enabled')}, limite {state.get('discharging_power_limit')} W) "
+                "-- se vuelven a preparar")
     try:
         _load_follow_prepare(b)
     except Exception:
         log.exception(f"[{b.get('name')}] fallo rehaciendo sus tareas")
 
 
-def _load_follow_verify(b: dict, watts: float, check_base: bool = True) -> bool:
+def _load_follow_verify(b: dict, watts: float, check_base: bool = True) -> bool | None:
     """Comprueba en el equipo (lectura nueva) que la ultima orden se aplico: su
     carga base y, si tiene que entregar, carga desactivada y descarga activa.
     Si no, se rehacen las tareas y se reenvia la carga base."""
@@ -3985,10 +4267,11 @@ def _load_follow_verify(b: dict, watts: float, check_base: bool = True) -> bool:
     address, user_id = b["ecoflow_ble_address"], cfg.get("ecoflow_user_id")
     state = ecoflow_ble.get_state(address, user_id, fresh=True) or {}
     if not state:
-        return True                     # sin lectura no se concluye nada
+        return None                     # sin lectura no se concluye nada: se volvera a mirar
     base_ok = not check_base or (state.get("base_load_power") is not None
                                  and abs(float(state["base_load_power"]) - watts) <= 1)
-    tasks_ok = watts <= 0 or (state.get("charging_task_enabled") is False and state.get("discharging_task_enabled") is True)
+    tasks_ok = watts <= 0 or (state.get("charging_task_enabled") is False and state.get("discharging_task_enabled") is True
+                              and not _load_follow_limit_zero(state))
     if base_ok and tasks_ok:
         return True
     log.warning(f"[{b.get('name')}] seguimiento: la orden de {watts:.0f} W no se aplico (carga base "
@@ -4003,6 +4286,12 @@ def _load_follow_verify(b: dict, watts: float, check_base: bool = True) -> bool:
     return False
 
 
+def _load_follow_forget_command(cfg: dict, b: dict) -> None:
+    """Que el plan reenvie su proxima orden a este grupo aunque sea la misma de antes."""
+    for uid in _load_follow_group_ids(cfg, b):
+        battery_exec._last_command.pop(uid, None)
+
+
 def _load_follow_charge(b: dict, watts: float) -> bool:
     """Limite de carga de una bateria que absorbe excedente (placas en alterna).
     Al empezar: carga base a 0, descarga desactivada y carga activada hasta su
@@ -4014,12 +4303,12 @@ def _load_follow_charge(b: dict, watts: float) -> bool:
             _load_follow_charging.discard(b["id"])
             ok = ecoflow_ble.set_charging_task(address, user_id, enable=False)
             # Vuelve al plan: que le reenvie su orden aunque sea "la misma de antes".
-            group = b.get("ecoflow_main_sn") or b["id"]
-            for u in cfg.get("batteries") or []:
-                if (u.get("ecoflow_main_sn") or u["id"]) == group:
-                    battery_exec._last_command.pop(u["id"], None)
+            _load_follow_forget_command(cfg, b)
             return ok
         if b["id"] not in _load_follow_charging:
+            # Sus tareas dejan de ser las de la ultima orden del plan: si luego esto falla y
+            # tiene que pararla el, que no se la salte por repetida.
+            _load_follow_forget_command(cfg, b)
             ecoflow_ble.set_base_load(address, user_id, 0)
             if not ecoflow_ble.set_discharging_task(address, user_id, enable=False):
                 return False
@@ -4030,8 +4319,12 @@ def _load_follow_charge(b: dict, watts: float) -> bool:
             _load_follow_charging.add(b["id"])
             log.info(f"[{b.get('name')}] seguimiento: carga con excedente solar activada ({watts:.0f} W)")
             return True
-        return ecoflow_ble.set_charging_task(address, user_id, power_limit_w=watts)
+        if ecoflow_ble.set_charging_task(address, user_id, power_limit_w=watts):
+            return True
+        _load_follow_charging.discard(b["id"])   # no se sabe como quedo: la proxima, encenderla entera
+        return False
     except Exception:
+        _load_follow_charging.discard(b["id"])
         log.exception(f"[{b.get('name')}] fallo ajustando la carga con excedente a {watts:.0f} W")
         return False
 
@@ -4040,15 +4333,41 @@ _load_follow_charging: set[str] = set()
 
 
 def _load_follow_release(b: dict) -> bool:
-    """Fin del seguimiento de esta bateria: carga base 0 y descarga desactivada;
-    el siguiente ciclo del plan vuelve a mandarla."""
+    """Fin del seguimiento de esta bateria: queda en STANDBY y el siguiente ciclo
+    del plan vuelve a mandarla.
+
+    Standby = tarea de carga DESACTIVADA + tarea de descarga ACTIVA a 0 W
+    (criterio del usuario, 11-dic; el mismo que ya usa el plan en "sin accion").
+    BUG REAL (11-dic): antes ponia la carga base a 0 y DESACTIVABA la descarga:
+    sin tarea de descarga la STREAM vuelve a su autoconsumo y seguia entregando
+    230-280 W durante "reservado". Y todo iba solo por Bluetooth: con el BLE
+    caido (Ultra X) fallaba 5 veces y la bateria se quedaba como estaba. Ahora
+    carga y descarga van por los metodos de la bateria, que en modo hibrido caen
+    a la nube; la carga base (solo existe por Bluetooth) se pone a 0 si se puede,
+    y con el limite de descarga a 0 W no puede entregar nada igualmente."""
     cfg = config_store.load_config()
-    address, user_id = b["ecoflow_ble_address"], cfg.get("ecoflow_user_id")
     try:
-        if not ecoflow_ble.set_base_load(address, user_id, 0):
+        bat = _battery_from_cfg(b, cfg)
+        base_ok = False
+        ok_off = ok_dis = None
+        if ecoflow_ble.order_failed_recently(b["ecoflow_ble_address"]):
+            # Bluetooth acaba de no contestar: primero lo que llega por la nube.
+            ok_dis = bat.ecoflow_set_discharging_task(enable=True, power_limit_w=0)
+            ok_off = bat.ecoflow_set_charging_task(enable=False)
+        try:
+            base_ok = bat.ecoflow_set_base_load(0)
+        except Exception as e:
+            log.info(f"[{b.get('name')}] carga base a 0 sin confirmar por Bluetooth ({e}); se sigue por la nube")
+        if ok_off is None:
+            ok_off = bat.ecoflow_set_charging_task(enable=False)
+            ok_dis = bat.ecoflow_set_discharging_task(enable=True, power_limit_w=0)
+        if not (ok_off and ok_dis):
             return False
-        ecoflow_ble.set_discharging_task(address, user_id, enable=False)
+        if not base_ok:
+            log.info(f"[{b.get('name')}] en standby por la nube (carga off, descarga a 0 W); "
+                     "carga base sin tocar hasta que vuelva el Bluetooth")
         _load_follow_prepared.discard(b["id"])
+        _load_follow_charging.discard(b["id"])   # su tarea de carga acaba de quedar apagada
         # Que el siguiente ciclo del plan le reenvie su orden sin esperar al
         # "misma orden ya enviada" (se le cambiaron las tareas por fuera).
         group = b.get("ecoflow_main_sn") or b["id"]
@@ -4061,14 +4380,25 @@ def _load_follow_release(b: dict) -> bool:
         return False
 
 
+def _load_follow_cut(b: dict) -> bool:
+    """La bateria no acepta la carga base y sigue entregando mas de lo que gasta la
+    casa: limite de descarga a 0 W, que en modo hibrido llega por la nube. Al volver
+    el Bluetooth, _load_follow_ensure la prepara de nuevo."""
+    if not _battery_from_cfg(b, config_store.load_config()).ecoflow_set_discharging_task(enable=True, power_limit_w=0):
+        return False
+    _load_follow_prepared.discard(b["id"])
+    return True
+
+
 # Respuesta aprendida de cada bateria (retraso y ritmo): se guarda para no
 # empezar de cero en cada reinicio.
 FOLLOW_RESPONSE_PATH = os.environ.get("FOLLOW_RESPONSE_PATH", "/data/follow_response.json")
 _follow_learner = load_follower.ResponseLearner(
     store=(lambda: json_store.load(FOLLOW_RESPONSE_PATH), lambda d: json_store.save(FOLLOW_RESPONSE_PATH, d)))
+_internet_failover = internet_failover.InternetFailover(config_store.load_config, _battery_from_cfg)
 _load_follower = load_follower.LoadFollower(_load_follow_context, _load_follow_send, _load_follow_release,
                                             _load_follow_ensure, _load_follow_verify, _load_follow_charge,
-                                            learner=_follow_learner)
+                                            learner=_follow_learner, cut=_load_follow_cut)
 
 
 def start_background_threads() -> None:
@@ -4101,6 +4431,11 @@ def start_background_threads() -> None:
     threading.Thread(target=background_loop, daemon=True).start()
     threading.Thread(target=_live_sensor_loop, daemon=True).start()
     threading.Thread(target=_load_follower.run, name="load-follower", daemon=True).start()
+    threading.Thread(target=_internet_failover.run, name="internet-failover", daemon=True).start()
+    # Enlace Bluetooth de las baterias (18-dic): que proxy conecta cada una,
+    # con que senal, huecos libres y avisos en el registro. Solo observa.
+    import ble_link
+    threading.Thread(target=ble_link.run, args=(config_store.load_config,), name="ble-link", daemon=True).start()
     threading.Thread(target=_run_wallpanel_server, daemon=True).start()
     threading.Thread(target=_run_full_access_server, daemon=True).start()
     threading.Thread(target=_reactive_trigger.worker_loop, daemon=True).start()

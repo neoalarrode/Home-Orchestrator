@@ -49,6 +49,45 @@ MISSING_ENTITY_WARN_SECONDS = 6 * 3600
 _missing_warned_at: dict[str, float] = {}
 
 
+# BUG (simulacion 28-dic): el apagado al cerrar la ventana se mandaba UNA vez. Si HA
+# o el enchufe no respondian justo entonces, en el ciclo siguiente se tomaba por
+# "encendida a mano" y se quedaba encendida sin limite. Se repite cada tanto hasta
+# verla apagada; si HA acepta OFF_MAX_TRIES ordenes con el enchufe a la vista y
+# sigue encendida, se deja y se avisa.
+OFF_RETRY_SECONDS = 10
+OFF_MAX_TRIES = 6
+_last_off_at: dict[str, datetime] = {}
+
+
+def _confirm_off(load_id: str, name: str, switch: str, now: datetime) -> str | None:
+    """Sigue con un apagado sin confirmar. Devuelve que contar, o None si no lo hay."""
+    tries = deferrable_store.get_session_info(load_id).get("off_pending")
+    if tries is None:
+        return None
+    try:
+        state = ha_client.get_state(switch)["state"]
+    except Exception:
+        return "apagado pendiente: Home Assistant no responde"
+    if state == "off":
+        deferrable_store.set_off_pending(load_id, None)
+        return None
+    last = _last_off_at.get(load_id)
+    if last is not None and 0 <= (now - last).total_seconds() < OFF_RETRY_SECONDS:
+        return "apagado pendiente de confirmar"
+    if tries >= OFF_MAX_TRIES:
+        deferrable_store.set_off_pending(load_id, None)
+        log.warning("[%s] no se apaga: %s sigue en '%s' tras %d ordenes", name, switch, state, tries)
+        return "AVISO: no se ha podido apagar"
+    _last_off_at[load_id] = now
+    try:
+        ha_client.turn_off(switch)
+        if state == "on":            # sin conexion no cuenta: se insiste hasta que vuelva
+            deferrable_store.set_off_pending(load_id, tries + 1)
+    except Exception as e:
+        return f"apagado pendiente ({e})"
+    return "se repite la orden de apagar"
+
+
 def _missing_entities(load: dict) -> list[str]:
     missing = []
     for key in ("switch_entity", "power_sensor"):
@@ -83,6 +122,29 @@ def _missing_entities(load: dict) -> list[str]:
 # pasado ese tope se corta igual, tratandolo como "algo va mal" en vez de
 # sostener la carga encendida para siempre.
 NOT_INTERRUPTIBLE_STILL_RUNNING_W = 50.0
+# Un programa hace PAUSAS (remojo, desague) por debajo de ese umbral. BUG REAL
+# (11-dic, 01:05): el lavavajillas iba por 2 h 22 min de un programa de 3 h 20 y
+# se le corto la corriente en una pausa de segundos. Pausas medidas: hasta ~4
+# min. Solo ha terminado cuando lleva este tiempo SEGUIDO sin consumir.
+# BUG REAL (1-ene, 04:24): con 900 s (15 min) se volvio a cortar un programa
+# largo en una pausa de remojo/desague mas larga de lo habitual (el usuario pone
+# programas de 1 h a 3 h 40 "segun cuanta suciedad hay", con pausas variables).
+# La decision de "ha terminado" NO debe depender de la duracion estimada ni de
+# ninguna ventana fija, solo del consumo: un programa no se para 30 min seguidos
+# a mitad, y un lavavajillas terminado se queda en reposo para siempre, asi que
+# cortar tras 30 min seguidos por debajo del umbral es seguro. Asimetria: cortar
+# pronto arruina el lavado; esperar de mas solo cuesta unos pocos W de reposo.
+# Reproducido y validado en sim/lava_pausa.py (37/150 cortes con 900 -> 0 con 1800).
+PROGRAM_PAUSE_SECONDS = 1800
+_no_reading_at: dict[str, datetime] = {}   # ultima vez que el enchufe no dio lectura
+START_RESERVE_MIN_W = 1000.0   # la media de un programa queda muy por debajo de su resistencia
+
+
+def _is_on(switch: str) -> bool:
+    try:
+        return ha_client.get_state(switch)["state"] == "on"
+    except Exception:
+        return False
 
 
 def _in_any_window(now: datetime, occurrences: list[dict]) -> dict | None:
@@ -105,15 +167,31 @@ def _still_running_past_window(load: dict, power_sensor: str | None, now: dateti
     started = session.get("active_since")
     if started is None:
         return None
-    elapsed_min = (now - datetime.fromisoformat(started)).total_seconds() / 60
+    # BUG (simulacion 28-dic): el tope contaba desde que se abria la ventana. Con
+    # la ventana de las 00:00 y el programa puesto a las 03:45, a las 06:00 se
+    # cortaba la corriente a mitad. Cuenta desde su primer consumo.
+    elapsed_min = (now - datetime.fromisoformat(session.get("first_running_at") or started)).total_seconds() / 60
     if elapsed_min >= deferrable_store.MAX_PLAUSIBLE_SESSION_MINUTES:
         return None
-    live_w = ha_client.get_numeric_state(power_sensor, default=0.0)
-    return live_w if live_w > NOT_INTERRUPTIBLE_STILL_RUNNING_W else None
+    live_w = ha_client.get_numeric_state(power_sensor, default=None)
+    if live_w is None:
+        # Enchufe sin conexion: no se sabe si ha terminado, no se corta. Y al
+        # volver, la pausa se cuenta desde entonces (puede volver en una).
+        _no_reading_at[load["id"]] = now
+        return 0.0
+    if live_w > NOT_INTERRUPTIBLE_STILL_RUNNING_W:
+        deferrable_store.mark_running(load["id"], now)
+        return live_w
+    marks = [datetime.fromisoformat(session["last_running_at"])] if session.get("last_running_at") else []
+    if marks and load["id"] in _no_reading_at:
+        marks.append(_no_reading_at[load["id"]])
+    if marks and (now - max(marks)).total_seconds() < PROGRAM_PAUSE_SECONDS:
+        return live_w   # pausa dentro del programa
+    return None
 
 
 def execute(loads: list[dict], schedules: dict[str, dict], now: datetime,
-            live_surplus_w: float, dry_run: bool = True):
+            live_surplus_w: float, dry_run: bool = True, room_ready=None):
     """
     `live_surplus_w`: excedente solar real medido ahora mismo (el mismo
     numero que usa el resto del ciclo), solo se usa para decidir si cortar
@@ -136,6 +214,7 @@ def execute(loads: list[dict], schedules: dict[str, dict], now: datetime,
 
     for load in loads:
         if not load.get("enabled", True):
+            deferrable_store.mark_ran(load["id"], now)   # la salta el usuario: no se recupera luego
             continue
         load_id, name, switch = load["id"], load["name"], load["switch_entity"]
         power_sensor = load.get("power_sensor")
@@ -172,23 +251,46 @@ def execute(loads: list[dict], schedules: dict[str, dict], now: datetime,
                 active_occ = None
 
         if active_occ:
+            deferrable_store.set_off_pending(load_id, None)
             expected_power_now_w += active_occ["energy_wh"] / duration_hours
-            live_power_by_id[load_id] = ha_client.get_numeric_state(power_sensor, default=0.0) if power_sensor else 0.0
-            deferrable_store.record_session_start(load_id, now)
+            reading = ha_client.get_numeric_state(power_sensor, default=None) if power_sensor else 0.0
+            if reading is None:
+                _no_reading_at[load_id] = now   # al cerrar la ventana no se sabra si ha terminado
+            live_power_by_id[load_id] = reading or 0.0
+            # BUG REAL (11-dic): el lavavajillas lo puso el usuario a las 22:43 y a
+            # las 00:00 empezo la ventana: la app lo tomo por suyo, lo apago y
+            # aprendio de el. Si ya trabaja al abrirse la ventana, es ajeno.
+            deferrable_store.record_session_start(
+                load_id, now,
+                already_running=bool(power_sensor) and _last_turn_on.get(load_id) is None
+                and live_power_by_id[load_id] > NOT_INTERRUPTIBLE_STILL_RUNNING_W,
+            )
             if power_sensor:
                 deferrable_store.accumulate_session_energy(load_id, live_power_by_id[load_id], now)
+                if live_power_by_id[load_id] > NOT_INTERRUPTIBLE_STILL_RUNNING_W:
+                    deferrable_store.mark_running(load_id, now)
             mode_txt = "excedente solar" if active_occ["mode"] == "solar" else "hora barata"
             window_txt = f"{active_occ['start'][11:16]}-{active_occ['end'][11:16]}"
             line = f"{prefix}[{name}] ENCENDIDA ({mode_txt}, ventana {window_txt})"
             if not dry_run:
                 last_on = _last_turn_on.get(load_id)
-                if last_on is None or (now - last_on).total_seconds() >= SWITCH_REASSERT_SECONDS:
+                # Recien empezada y sin consumir todavia: primero se le hace hueco
+                # (las baterias bajan su carga); se enciende en un ciclo proximo.
+                starting = last_on is None and live_power_by_id[load_id] < NOT_INTERRUPTIBLE_STILL_RUNNING_W
+                if starting and room_ready is not None and not room_ready(
+                        f"carga {name}", max(START_RESERVE_MIN_W, active_occ["energy_wh"] / duration_hours)):
+                    line = f"{prefix}[{name}] a punto de encender: bajando antes la carga de las baterias"
+                elif last_on is None or (now - last_on).total_seconds() >= SWITCH_REASSERT_SECONDS:
                     try:
                         ha_client.turn_on(switch)
                         _last_turn_on[load_id] = now
                     except Exception as e:
                         _last_turn_on.pop(load_id, None)  # se reintenta en el ciclo siguiente
                         line += f" — AVISO: no se pudo encender en Home Assistant ({e})"
+            # Que HA acepte la orden no basta: con el enchufe sin conexion tambien la acepta.
+            if dry_run or live_power_by_id[load_id] > NOT_INTERRUPTIBLE_STILL_RUNNING_W \
+                    or (_last_turn_on.get(load_id) is not None and _is_on(switch)):
+                deferrable_store.mark_ran(load_id, now)
         elif (still_running_w := _still_running_past_window(load, power_sensor, now)) is not None:
             live_w = still_running_w
             expected_power_now_w += live_w
@@ -200,10 +302,15 @@ def execute(loads: list[dict], schedules: dict[str, dict], now: datetime,
             )
         else:
             _last_turn_on.pop(load_id, None)
+            foreign = bool(deferrable_store.get_session_info(load_id).get("already_running"))
             energy = deferrable_store.end_session(load_id, now)
             if energy is not None and energy > 1:
                 log_lines.append(f"{prefix}[{name}] sesion finalizada, ~{round(energy)}Wh medidos")
-            if energy is None:
+            if foreign and energy is not None:
+                line = f"{prefix}[{name}] ya estaba en marcha al empezar su ventana (puesta a mano) — no se apaga"
+            elif energy is None and not dry_run and (pending := _confirm_off(load_id, name, switch, now)):
+                line = f"{prefix}[{name}] {pending}"
+            elif energy is None:
                 # No habia ninguna ventana gestionada por la app activa para
                 # esta carga (`end_session` solo devuelve energia si HABIA
                 # una sesion que la propia app habia empezado). Si aun asi
@@ -222,6 +329,8 @@ def execute(loads: list[dict], schedules: dict[str, dict], now: datetime,
             else:
                 line = f"{prefix}[{name}] apagada (fuera de ventana programada)"
                 if not dry_run:
+                    deferrable_store.set_off_pending(load_id, 0)
+                    _last_off_at[load_id] = now
                     try:
                         ha_client.turn_off(switch)
                     except Exception as e:

@@ -45,6 +45,8 @@ def accumulate(battery_id: str, battery_name: str, charged_wh: float, discharged
     """
     if charged_wh <= 0 and discharged_wh <= 0:
         return
+    if not abs(charged_wh + discharged_wh) < float("inf"):
+        return  # un nan/inf dejaria el acumulado inservible para siempre
     # BUG REAL: `_load`/`_save` solo cogen `_lock` cada uno por separado, no
     # el ciclo completo lectura-modificacion-escritura -- dos llamadas casi
     # simultaneas (p.ej. el ciclo de fondo y un recalculo manual desde la

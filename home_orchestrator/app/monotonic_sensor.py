@@ -69,6 +69,19 @@ COUNTER_MAX_DELTA_KWH = 1000.0  # siempre >= grid_energy_store.MAX_COUNTER_STEP_
 
 _lock = threading.RLock()
 
+# Suelo por proceso: lo maximo que ya se ha publicado (o que HA ya tenia al
+# arrancar). BUG REAL (26-nov): sensor.battery_orchestrator_energy_discharged
+# bajo 617.534 -> 617.533 al reiniciar a las 13:35 (el fichero se vuelca
+# diferido y no tenia los ultimos incrementos) y otra vez a las 17:19. HA
+# avisa "not strictly increasing" y lo cuenta como reinicio del contador.
+_floor: dict[str, float] = {}
+_floor_checked: set[str] = set()
+# BUG REAL (28-dic, simulado): si HA aun no contestaba en el primer ciclo (arranque a la
+# vez tras un apagon) el suelo se daba por comprobado y el contador podia bajar.
+FLOOR_CHECK_MAX_TRIES = 200
+MAX_FLOOR_JUMP_KWH = 100000.0
+_floor_tries: dict[str, int] = {}
+
 
 def _load() -> dict:
     data = json_store.load(STORE_PATH)
@@ -199,6 +212,33 @@ def publishable(entity_id: str, total: float, get_known_ha_state=None,
                     publicado,
                 )
 
+        if entity_id not in _floor_checked and get_known_ha_state is not None:
+            # Una vez por proceso: lo que HA ya tiene es el suelo (cubre lo que
+            # se publico y no llego a volcarse a disco antes de reiniciar).
+            try:
+                known = get_known_ha_state()
+            except Exception:
+                known = None
+            tries = _floor_tries[entity_id] = _floor_tries.get(entity_id, 0) + 1
+            if known is not None or tries >= FLOOR_CHECK_MAX_TRIES:
+                _floor_checked.add(entity_id)
+            try:
+                known = float(known) if known is not None else None
+            except (TypeError, ValueError):
+                known = None
+            # Tambien si HA esta MUY por encima (30-dic, simulado: restaurar una
+            # copia del add-on de hace dias): publicar menos haria que HA contase
+            # el valor entero como consumo nuevo. Seguir desde arriba no suma nada.
+            if known is not None and math.isfinite(known) and 0 <= known - publicado <= MAX_FLOOR_JUMP_KWH:
+                if known - publicado > max_delta:
+                    log.warning("%s: HA ya tiene %.3f y aqui consta %.3f (copia antigua restaurada?) "
+                                "-- se sigue desde el valor de HA", entity_id, known, publicado)
+                _floor[entity_id] = max(_floor.get(entity_id, 0.0), known)
+        floor = _floor.get(entity_id)
+        if floor is not None and publicado < floor:
+            publicado = floor
+        _floor[entity_id] = publicado
+
         data[entity_id] = {"last_total": float(total), "published": publicado}
         _save(data)
         return publicado
@@ -210,4 +250,6 @@ def resync(entity_id: str, total: float) -> None:
     with _lock:
         data = _load()
         data[entity_id] = {"last_total": float(total), "published": float(total)}
+        _floor[entity_id] = float(total)
+        _floor_checked.add(entity_id)
         _save(data)

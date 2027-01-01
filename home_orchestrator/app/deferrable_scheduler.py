@@ -108,7 +108,15 @@ def _occurrence(plan_hours: list[datetime], idx: int, duration: int, mode: str, 
     return {
         "start": start.isoformat(), "end": end.isoformat(),
         "mode": mode, "reason": reason, "energy_wh": round(energy_wh),
+        "ran": False,   # lo pone a True deferrable_exec al encenderla de verdad
     }
+
+
+def _missed(occ: dict, now: datetime) -> bool:
+    """Ventana ya pasada sin que la carga llegase a encenderse (HO parado, casa sin
+    luz, enchufe que no respondia). Las guardadas sin la marca cuentan como hechas."""
+    return (occ.get("ran") is False and not occ.get("interrupted")
+            and datetime.fromisoformat(occ["end"]) <= now)
 
 
 # Una ventana se mide en horas de reloj enteras. Si de la hora en curso ya ha
@@ -188,7 +196,7 @@ def plan_for_load(load: dict, now: datetime, plan_hours: list[datetime],
     if frequency == "once":
         if load.get("done"):
             return None
-        if existing and existing.get("occurrences"):
+        if existing and existing.get("occurrences") and not _missed(existing["occurrences"][0], now):
             # Ya hay una ocurrencia decidida — vigente (por empezar o en
             # curso) o recien terminada. En los DOS casos se reutiliza tal
             # cual, nunca se recalcula sola: si se recalculara justo al
@@ -239,11 +247,15 @@ def plan_for_load(load: dict, now: datetime, plan_hours: list[datetime],
 
     started = []
     if existing and existing.get("date") == today:
-        started = [o for o in existing.get("occurrences", []) if datetime.fromisoformat(o["start"]) <= now]
+        started = [o for o in existing.get("occurrences", []) if datetime.fromisoformat(o["start"]) <= now
+                   and not _missed(o, now)]
 
     blocked = set()
     for occ in started:
-        start_dt = datetime.fromisoformat(occ["start"])
+        start_dt, end_dt = datetime.fromisoformat(occ["start"]), datetime.fromisoformat(occ["end"])
+        # BUG (simulacion 28-dic): pasada su primera hora dejaba de bloquear las
+        # demas y la segunda ventana del dia se montaba encima de la primera.
+        blocked.update(i for i, h in enumerate(plan_hours) if start_dt <= h < end_dt)
         if start_dt not in plan_hours:
             # Ocurrencia de una hora que ya ha quedado fuera de la ventana
             # actual de `plan_hours` (p.ej. empezo a medianoche y el addon

@@ -117,7 +117,8 @@ def get_numeric_state(entity_id: str, default: float | None = 0.0) -> float | No
         s = get_state(entity_id)["state"]
         if s.strip().lower() in STALE_STATES:
             return default
-        return float(s)
+        value = float(s)
+        return value if abs(value) < float("inf") else default   # "nan"/"inf" no es un dato
     except (HAError, ValueError, KeyError, requests.RequestException):
         return default
 
@@ -470,7 +471,10 @@ def _weighted_buckets(raw: list[dict], end: datetime) -> dict | None:
             cursor = piece_end
 
     reliable = {
-        k: seconds[k] >= MIN_COVERAGE_SECONDS_PER_HOUR and samples[k] >= 1 for k in keys
+        # Solo cuenta el TIEMPO medido: HA no graba nada mientras el valor no
+        # cambia, asi que exigir una muestra dentro de la hora daba por "sin
+        # datos" el sol de noche (0 W fijo) y lo rellenaba con la media del dia.
+        k: seconds[k] >= MIN_COVERAGE_SECONDS_PER_HOUR for k in keys
     }
     def _aggregate(name: str, k: tuple) -> float | None:
         if not reliable[k]:
@@ -489,7 +493,22 @@ def _weighted_buckets(raw: list[dict], end: datetime) -> dict | None:
         # franja no tiene cobertura propia).
         known = [v for v in avg.values() if v is not None]
         fallback = statistics.median(known) if known else None
-        out[name] = ({k: (avg[k] if avg[k] is not None else fallback) for k in keys}, dict(reliable))
+        # Antes que esa media, la MISMA hora del otro tipo de dia (simulacion
+        # 28-dic: sin fines de semana en el historico, las 20-22 h se preveian a
+        # 406 W con 1.300 W medidos a esa hora entre semana).
+        def _fill(k: tuple) -> float | None:
+            if avg[k] is not None:
+                return avg[k]
+            other = avg[(not k[0], k[1])]
+            return other if other is not None else fallback
+        out[name] = ({k: _fill(k) for k in keys}, dict(reliable))
+    # Media de cada dia por franja: para combinar varios sensores DIA A DIA
+    # (ver `_combined_forecast`). Un trozo de hora suelto no representa su dia.
+    out["_daily"] = {
+        name: {k: {d: day_num[name][k][d] / den for d, den in day_den[k].items()
+                   if den >= MIN_COVERAGE_SECONDS_PER_HOUR} for k in keys}
+        for name in _VARIANTS
+    }
     return out
 
 
@@ -641,13 +660,43 @@ def hourly_average_forecast(
     return values
 
 
+def _combined_forecast(components: list[tuple[str, str | None, int]], horizon_hours: int, days: int) -> list[float]:
+    """Suma con signo de varios sensores (`[(entidad, sign_filter, +1/-1)]`), hora
+    a hora: primero se suman los valores de CADA DIA y luego se coge la mediana
+    entre dias.
+
+    BUG REAL (12-dic, contrastado con 6 dias de consumo medido): se sumaban las
+    medianas de cada sensor por separado, y la suma de medianas no es la mediana
+    de la suma. Los dias en que la bateria cubre la noche la red marca ~0 y los
+    que no, al reves: las dos medianas salian bajas a la vez y la prevision de
+    las 20-22 h (punta) se quedaba en ~950 W con un consumo tipico de ~1450 W.
+
+    El primer componente (la red) marca que dias cuentan; si a otro le falta uno
+    se usa su propia mediana de la franja. Sin ningun dia util, la suma simple."""
+    parts = []
+    for entity_id, sign_filter, sign in components:
+        simple = hourly_average_forecast(entity_id, horizon_hours, days, default=0.0, sign_filter=sign_filter)
+        cached = _hourly_avg_cache.get((entity_id, days))
+        daily = ((cached[1] or {}).get("_daily") or {}).get(sign_filter or "raw") if cached else None
+        parts.append((simple, daily or {}, sign))
+    now = datetime.now()
+    out = []
+    for i in range(horizon_hours):
+        key = _bucket_key(now + timedelta(hours=i))
+        sums = [sum(sign * daily.get(key, {}).get(day, simple[i]) for simple, daily, sign in parts)
+                for day in parts[0][1].get(key, {})]
+        out.append(statistics.median(sums) if sums else sum(sign * simple[i] for simple, _, sign in parts))
+    return out
+
+
 # alias retrocompatible
 load_forecast_from_history = hourly_average_forecast
 
 
 def true_load_forecast(base_consumption_sensor: str, solar_sensors: list[str],
                         horizon_hours: int, days: int = 21,
-                        battery_power_sensor: str | None = None) -> list[float]:
+                        battery_power_sensor: str | None = None,
+                        subtract_sensor: str | None = None) -> list[float]:
     """
     Reconstruye el consumo REAL de la vivienda sumando el historico de cada
     componente por separado, hora a hora:
@@ -676,24 +725,20 @@ def true_load_forecast(base_consumption_sensor: str, solar_sensors: list[str],
     filtro se aplica antes de promediar (ver `sign_filter` en
     `hourly_average_forecast`).
     """
-    total = hourly_average_forecast(base_consumption_sensor, horizon_hours, days, default=0.0)
-
-    for ss in solar_sensors:
-        if not ss:
-            continue
-        solar = hourly_average_forecast(ss, horizon_hours, days, default=0.0)
-        total = [total[i] + solar[i] for i in range(horizon_hours)]
-
+    components: list[tuple[str, str | None, int]] = [(base_consumption_sensor, None, 1)]
+    components += [(ss, None, 1) for ss in solar_sensors if ss]
     if battery_power_sensor:
-        discharge = hourly_average_forecast(battery_power_sensor, horizon_hours, days, default=0.0, sign_filter="positive")
-        total = [total[i] + discharge[i] for i in range(horizon_hours)]
-
-    return total
+        components.append((battery_power_sensor, "positive", 1))
+    if subtract_sensor:
+        components.append((subtract_sensor, None, -1))
+        return [max(0.0, v) for v in _combined_forecast(components, horizon_hours, days)]
+    return _combined_forecast(components, horizon_hours, days)
 
 
 def true_load_forecast_from_grid(net_grid_sensor: str, solar_sensors: list[str],
                                   horizon_hours: int, days: int = 21,
-                                  battery_power_sensor: str | None = None) -> list[float]:
+                                  battery_power_sensor: str | None = None,
+                                  subtract_sensor: str | None = None) -> list[float]:
     """
     Igual que `true_load_forecast`, pero para el modo "unificado" del
     sensor de consumo (ver "Consumo de la casa" en Configuración): en vez
@@ -715,18 +760,14 @@ def true_load_forecast_from_grid(net_grid_sensor: str, solar_sensors: list[str],
     carga y la descarga se extraen del MISMO sensor filtrando cada mitad
     por separado (`sign_filter`, ver `hourly_average_forecast`).
     """
-    total = hourly_average_forecast(net_grid_sensor, horizon_hours, days, default=0.0)
-
-    for ss in solar_sensors:
-        if not ss:
-            continue
-        solar = hourly_average_forecast(ss, horizon_hours, days, default=0.0)
-        total = [total[i] + solar[i] for i in range(horizon_hours)]
-
+    components: list[tuple[str, str | None, int]] = [(net_grid_sensor, None, 1)]
+    components += [(ss, None, 1) for ss in solar_sensors if ss]
     if battery_power_sensor:
-        discharge = hourly_average_forecast(battery_power_sensor, horizon_hours, days, default=0.0, sign_filter="positive")
-        charge = hourly_average_forecast(battery_power_sensor, horizon_hours, days, default=0.0, sign_filter="negative")
-        total = [total[i] + discharge[i] - charge[i] for i in range(horizon_hours)]
+        components += [(battery_power_sensor, "positive", 1), (battery_power_sensor, "negative", -1)]
+    if subtract_sensor:
+        # Consumo SIN ese aparato (la climatizacion), restado tambien dia a dia.
+        components.append((subtract_sensor, None, -1))
+    total = _combined_forecast(components, horizon_hours, days)
 
     # El consumo real nunca es negativo — un resultado negativo aqui solo
     # puede venir de ruido de medida entre sensores independientes (p.ej.
@@ -852,5 +893,7 @@ def pv_forecast_from_entity(entity_id: str, horizon_hours: int) -> list[float]:
     try:
         current = float(state["state"])
     except (ValueError, KeyError, TypeError):
+        current = 0.0
+    if not abs(current) < float("inf"):
         current = 0.0
     return [current] + [0.0] * (horizon_hours - 1)

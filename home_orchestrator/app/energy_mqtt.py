@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 
 log = logging.getLogger(__name__)
 
@@ -24,15 +25,15 @@ NODE_ID = "home_orchestrator_energy"
 
 _lock = threading.Lock()
 _client = None
-_connect_tried = False
+_next_try = 0.0   # sin broker al arrancar se vuelve a probar cada minuto
 _announced: set[str] = set()
 
 
 def _get_client():
-    global _client, _connect_tried
+    global _client, _next_try
     with _lock:
-        if _client is None and not _connect_tried:
-            _connect_tried = True
+        if _client is None and time.monotonic() >= _next_try:
+            _next_try = time.monotonic() + 60
             try:
                 import ha_mqtt
                 c = ha_mqtt.HAMqttClient(client_id=NODE_ID)
@@ -63,6 +64,13 @@ def discovery_payload(entity_id: str, attributes: dict) -> dict:
     return payload
 
 
+def _registered(ha_client, entity_id: str) -> bool:
+    """True si HA ya tiene la entidad en su registro (creada por MQTT en otro
+    arranque). Un estado puesto por la API REST no esta en el registro."""
+    found = ha_client.render_template("{{ config_entry_id('%s') }}" % entity_id)
+    return str(found or "").strip().lower() not in ("", "none")
+
+
 def publish(entity_id: str, state, attributes: dict) -> bool:
     """Publica `entity_id` por MQTT (anunciandolo la primera vez). False si
     no hay MQTT: entonces hay que publicarlo por REST."""
@@ -74,7 +82,10 @@ def publish(entity_id: str, state, attributes: dict) -> bool:
     if entity_id not in _announced:
         try:
             import ha_client
-            ha_client.delete_state(entity_id)
+            # Si ya es la nuestra no se borra: HA no vuelve a escribir un valor
+            # que no ha cambiado y el sensor desaparecia hasta que cambiase.
+            if not _registered(ha_client, entity_id):
+                ha_client.delete_state(entity_id)
         except Exception:
             log.debug("No se pudo borrar el estado REST de %s", entity_id, exc_info=True)
         client.publish(f"{base}/config", discovery_payload(entity_id, attributes), retain=True)

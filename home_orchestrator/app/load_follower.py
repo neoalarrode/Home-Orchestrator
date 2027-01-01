@@ -35,6 +35,7 @@ POLL_SECONDS = 1.0
 DEFAULT_MARGIN_W = 50          # importacion que se deja siempre (anti-vertido)
 DEFAULT_DEADBAND_W = 25        # cambios por debajo de esto no se mandan
 METER_TIMEOUT_SECONDS = 2.0
+METER_LOST_UNKNOWN_SECONDS = 30.0   # y a las que aun no se ha mandado nada (tras un reinicio)
 METER_LOST_SECONDS = 5.0       # sin lectura del contador este tiempo -> todo a 0
 SHADOW_LOG_SECONDS = 15.0      # en sombra, un resumen cada tanto (no cada segundo)
 # Reparto por EFICIENCIA (decision del usuario, 1-nov): el minimo de unidades
@@ -43,8 +44,19 @@ SHADOW_LOG_SECONDS = 15.0      # en sombra, un resumen cada tanto (no cada segun
 # se quita cuando cabe en una menos a menos de REMOVE_W cada una (histeresis).
 # Proporcional a la potencia maxima REAL de las unidades (la que informa cada
 # equipo, `max_w`), no un numero fijo: con 1200 W salen los 900/600 de antes.
-ADD_FRACTION_OF_MAX = 0.75
-REMOVE_FRACTION_OF_MAX = 0.5
+# 11-dic (criterio del usuario): una sola bateria hasta su maximo (1200 W); la
+# segunda entra solo cuando la demanda lo supera, y sale por debajo del 80 %
+# (960 W) para no entrar y salir con cada pico. Antes 0.75/0.5 (900/600 W).
+ADD_FRACTION_OF_MAX = 1.0
+REMOVE_FRACTION_OF_MAX = 0.8
+# Y tiene que mantenerse: 28-dic, en el registro real, con la casa a 1000-1200 W el numero
+# de baterias cambiaba en el 2-6 % de las lecturas con la casa estable (15 % a
+# 1200-1300 W). Un segundo suelto suele ser el propio ajuste de la bateria.
+# Si la demanda pasa claramente de lo que dan las activas, la siguiente entra en el acto.
+REMOVE_HOLD_S = 30.0
+ADD_HOLD_S = 5.0
+ADD_NOW_FRACTION = 1.1
+REMOVE_NOW_FRACTION = 0.5      # y si cae claramente por debajo, la que sobra sale en el acto
 # Rotacion (como mucho una vez cada SWAP_MIN_SECONDS): ver SWAP_SCORE_WH.
 # Orden de entrada a descargar (6-nov, decision del usuario): primero las que
 # mas energia tienen y menos gastan sus propios enchufes -- la energia que les
@@ -86,9 +98,52 @@ ENSURE_TASKS_SECONDS = 10.0
 # Cada orden se verifica leyendo el equipo VERIFY_AFTER_S despues (el equipo
 # tarda ~2 s en aplicarla: leer al instante daria el valor anterior).
 VERIFY_AFTER_S = 3.0
+VERIFY_UNREAD_RETRY_S = 20.0    # la lectura de comprobacion fallo: cuando se repite
 # Liberar un equipo que no responde: reintentos en su hilo, no en cada lectura.
 RELEASE_ATTEMPTS = 5
 RELEASE_RETRY_S = 10.0
+# Si tras RELEASE_ATTEMPTS no se confirma la carga base a 0, la liberacion queda
+# pendiente y se reintenta cada esto (BUG REAL 11-dic: antes se abandonaba y la
+# STREAM Ultra X seguia entregando su ultima carga base sin que nadie lo supiera).
+RELEASE_PENDING_RETRY_S = 60.0
+# Un equipo que se deja leer pero lleva este tiempo sin aceptar NINGUNA orden no
+# cuenta para el reparto. 28-dic (simulado): se le seguia dando toda la demanda y,
+# como no bajaba de energia, seguia siendo el primero: la casa compraba el 72 %.
+# Se le siguen mandando ordenes (a 0); en cuanto confirma una, vuelve.
+# 8 s y no 30: de 103 rechazos reales (18 al 28-dic), 73 se arreglaron en 5 s o menos,
+# 1 entre 6 y 10, y 29 siguieron mas de 10. Esperar 30 dejaba la casa 60 s por encima
+# de lo contratado con dos mudas (simulado; con 8, 21 s).
+UNRESPONSIVE_S = 8.0
+# Si recae a los pocos minutos de volver es que la conexion va y viene: apartarla y
+# recuperarla cada vez hacia vaiven (simulado: vertido 271 -> 966 Wh). Se espera mas.
+UNRESPONSIVE_AGAIN_S = 30.0
+RELAPSE_S = 300.0
+# Y el que acepta las ordenes pero no entrega (28-dic, simulado: la casa compraba el
+# 21 % en vez del 9 %). Hace falta que lo digan los dos: su propia lectura a cero y
+# el contador comprando, todo este tiempo seguido. Se vuelve a probar pasado el descanso.
+# El que no acepta ordenes se queda entregando la ultima. 28-dic (simulado): si la
+# casa baja, vertia ~540 W hasta 170 s con las demas ya a cero. Con este vertido
+# seguido se le corta la descarga por la otra via (la nube).
+CUT_SPILL_W = 100.0
+# Una orden que lleva este tiempo sin contestar cuenta ya como no aceptada: el
+# Bluetooth tarda 40 s en darse por vencido.
+HUNG_ORDER_S = 15.0
+# A la apartada por no aceptar ordenes se le prueba cada tanto, no en cada lectura.
+BENCHED_RETRY_S = 5.0
+REFUSED_LOG_S = 60.0
+CUT_AFTER_S = 10.0
+CUT_RETRY_S = 60.0
+IDLE_S = 120.0
+IDLE_REST_S = 600.0
+IDLE_MIN_ORDER_W = 100.0
+IDLE_MIN_BOUGHT_W = 100.0    # compra media mientras tanto
+# Vaiven (28-dic, simulado): si el retraso aprendido no es el real, lo que se cree
+# que entregan no cuadra con lo que ve el contador y las ordenes saltan de cero al
+# tope sin parar. Con SWING_REVERSALS cambios de sentido de mas de SWING_MIN_W en
+# SWING_WINDOW_S se sigue la media de esa ventana hasta que se calma.
+SWING_WINDOW_S = 12.0
+SWING_MIN_W = 250.0
+SWING_REVERSALS = 4
 # Llamadas en hilos por equipo (False en tests: en linea).
 ASYNC_CALLS = True
 
@@ -100,6 +155,22 @@ def _num_or(value, default: float) -> float:
         return float(value) if value is not None and value != "" else float(default)
     except (TypeError, ValueError):
         return float(default)
+
+
+def count_reversals(values: list[float], min_w: float) -> int:
+    """Cambios de sentido de al menos `min_w` en una serie."""
+    if not values:
+        return 0
+    n, direction, extreme = 0, 0, values[0]
+    for v in values[1:]:
+        if direction >= 0 and v > extreme or direction <= 0 and v < extreme:
+            if direction == 0 and abs(v - extreme) >= min_w:
+                direction = 1 if v > extreme else -1
+            if direction != 0:
+                extreme = v
+        elif direction != 0 and abs(v - extreme) >= min_w:
+            n, direction, extreme = n + 1, -direction, v
+    return n
 
 
 class ResponseLearner:
@@ -123,6 +194,7 @@ class ResponseLearner:
     LEARN_EXPLORE_FACTOR = 1.25
     LEARN_DONE_FRACTION = 0.85
     LEARN_TIMEOUT_S = 20.0
+    LEARN_MAX_DROP = 0.5
     LEARN_ALPHA = 0.3
     DELAY_RANGE_S = (0.3, 10.0)
     RAMP_RANGE_W_PER_S = (20.0, 3000.0)
@@ -199,7 +271,9 @@ class ResponseLearner:
             if last is not None and t > last[0]:
                 slope = (moved_w - last[1]) / (t - last[0])
                 probe["max_slope_any"] = max(probe.get("max_slope_any", 0.0), slope)
-                if last[2] >= self.LEARN_BEHIND_W:
+                # Quieta (aun en su retraso) no dice nada de su ritmo: 28-dic, simulado, se
+                # aprendia 0 W/s y la bateria subia a 20 W/s, casi dos minutos por encima de 5 kW.
+                if last[2] >= self.LEARN_BEHIND_W and slope > 0:
                     probe["max_slope"] = max(probe.get("max_slope", 0.0), slope)
             probe["last"] = (t, moved_w, behind)
             if probe["moved"] is not None and moved_w >= abs(span) * self.LEARN_DONE_FRACTION:
@@ -225,7 +299,8 @@ class ResponseLearner:
         if ramp is None:
             ramp = cur["ramp"]
         lo, hi = self.RAMP_RANGE_W_PER_S
-        ramp = min(hi, max(lo, ramp))
+        # Una sola medida no la frena a menos de la mitad.
+        ramp = min(hi, max(lo, ramp, cur["ramp"] * self.LEARN_MAX_DROP))
         n = self.samples.setdefault(bid, {}).get(case, 0)
         a = 1.0 if (bid not in self.params or case not in self.params[bid]) else self.LEARN_ALPHA
         new = {"delay": round(cur["delay"] + a * (delay - cur["delay"]), 2),
@@ -331,8 +406,11 @@ def solar_charge_targets(net_w: float, followers: list[dict], charging_now: bool
 
 
 def _score_wh(f: dict) -> float:
-    """Energia que le quedaria a la unidad para la casa tras sus enchufes."""
-    return float(f.get("available_wh") or 0.0) - float(f.get("outlet_drain_wh") or 0.0)
+    """Energia que le quedaria a la unidad para la casa tras sus enchufes,
+    por su eficiencia real (11-dic, ver efficiency_store): con la misma energia
+    entra antes la que menos pierde. Sin dato de eficiencia, cuenta entera."""
+    base = float(f.get("available_wh") or 0.0) - float(f.get("outlet_drain_wh") or 0.0)
+    return base * float(f.get("roundtrip") or 1.0)
 
 
 def _priority(f: dict) -> float:
@@ -438,7 +516,7 @@ class _Worker:
 
     def cancel_base(self) -> None:
         with self._cv:
-            self._base = None
+            self._base = self._charge = None
 
     def idle(self) -> bool:
         with self._cv:
@@ -465,7 +543,7 @@ class LoadFollower:
     """Hilo del seguimiento. `context()` lo da main.py: config, SOC y permiso
     del planificador; `send(battery_cfg, watts)` manda la carga base."""
 
-    def __init__(self, context, send, release=None, ensure=None, verify=None, charge=None, learner=None):
+    def __init__(self, context, send, release=None, ensure=None, verify=None, charge=None, learner=None, cut=None):
         self._context = context
         self._send = send
         # `charge(battery_cfg, watts)`: limite de carga (0 = dejar de cargar).
@@ -479,6 +557,11 @@ class LoadFollower:
         # `release(battery_cfg)`: devolver la bateria al planificador cuando deja
         # de seguir (fin de la prueba, cambio de modo...).
         self._release = release
+        # `cut(battery_cfg) -> bool`: cortar la descarga de una que no acepta ordenes.
+        self._cut = cut
+        self._cut_at: dict[str, float] = {}
+        self._cut_ok: set[str] = set()
+        self._spill_since: float | None = None
         # `ensure(battery_cfg)`: comprobar/rehacer sus tareas (carga off, descarga on).
         self._ensure = ensure
         self._last_ensure: dict[str, float] = {}
@@ -487,17 +570,19 @@ class LoadFollower:
         self._verify = verify
         self._verify_due: dict[str, tuple[float, float]] = {}
         self._followed: set[str] = set()
+        self._last_cfg: dict[str, dict] = {}     # ultima config de cada seguidora: para pararla si la borran
         self._last_log = 0.0
         self._current: dict[str, float] = {}
         self._last_meter: float | None = None
         self._last_meter_ts = 0.0
         self._last_shadow_log = 0.0
         self._active: list[str] = []
+        self._step_since: tuple[int, float] | None = None    # hacia mas o menos baterias, y desde cuando
         self._last_swap = 0.0
         # Estimacion de lo entregado de verdad por cada equipo, y el historial de
         # ordenes [(ts, vatios)] con el que se calcula (ver _advance_estimates).
         self._estimate: dict[str, float] = {}
-        self._orders: dict[str, list[tuple[float, float]]] = {}
+        self._orders: dict[str, list[list[float]]] = {}
         self._last_advance = None
         self._stop = threading.Event()
         self.status: dict = {"mode": "off"}
@@ -506,7 +591,21 @@ class LoadFollower:
         self.asynchronous = ASYNC_CALLS
         self._workers: dict[str, _Worker] = {}
         self._failed: set[str] = set()      # ordenes que el equipo no confirmo
+        self._refusing_since: dict[str, float] = {}   # desde cuando no acepta ninguna orden
+        self._benched: set[str] = set()
+        self._tried_at: dict[str, float] = {}         # ultima orden de carga base mandada
+        self._refused_log: dict[str, float] = {}      # ultimo aviso de orden no aceptada
+        self._sending: dict[str, float] = {}          # orden en vuelo, y desde cuando
+        self._back_at: dict[str, float] = {}     # cuando volvio a aceptar ordenes
+        self._idle_since: dict[str, list[float]] = {}   # desde cuando no entrega, suma y nº de lecturas
+        self._idle_until: dict[str, float] = {}       # apartada hasta
+        self._demand_log: list[tuple[float, float]] = []   # demanda calculada en los ultimos segundos
+        self._swinging = False
         self._lock = threading.Lock()
+        # Liberaciones sin confirmar: {id: (battery_cfg, proximo_intento_monotonic)}
+        self._pending_release: dict[str, tuple[dict, float]] = {}
+        self._release_inflight: set[str] = set()
+        self._started_at = time.monotonic()
         self._warned_direct_meter = False
 
     def stop(self) -> None:
@@ -531,8 +630,10 @@ class LoadFollower:
         ctx = self._context()
         mode = ctx.get("mode") or "off"
         host = ctx.get("meter_host")
+        by_id = {b["id"]: b for b in ctx.get("batteries_cfg") or []}
+        self._last_cfg.update({f["id"]: by_id[f["id"]] for f in ctx.get("followers") or [] if f["id"] in by_id})
         if mode == "off" or not host:
-            self._release_missing(set(), ctx)
+            self._release_missing(set(), ctx, off=True)
             self.status = {"mode": mode}
             return
         now = time.monotonic()
@@ -540,15 +641,33 @@ class LoadFollower:
         if reader is not None:
             meter = reader()          # a traves del plugin de Shelly
         else:
-            if not self._warned_direct_meter:
+            # Al arrancar, el plugin de Shelly tarda unos segundos en cargarse.
+            if not self._warned_direct_meter and now - self._started_at > 60:
                 log.warning("Seguimiento de carga: el plugin de Shelly no tiene el contador %s dado de alta "
                             "-- se lee directamente", host)
                 self._warned_direct_meter = True
             meter = read_shelly_w(host, session)
         if meter is None:
-            if now - self._last_meter_ts > METER_LOST_SECONDS and any(self._current.values()):
-                log.warning("Seguimiento de carga: sin lectura del contador %s -- carga base a 0", host)
-                self._apply({k: 0.0 for k in self._current}, ctx, "contador sin respuesta")
+            lost = now - max(self._last_meter_ts, self._started_at)
+            if lost > METER_LOST_SECONDS:
+                # 28-dic (simulado): si justo esa orden no llegaba no se repetia, y la bateria
+                # seguia entregando lo de antes hasta que volvia el contador. Igual tras un
+                # reinicio: de ninguna se sabia nada y a ninguna se le mandaba parar.
+                with self._lock:
+                    failed, self._failed = self._failed, set()
+                delivering = any(list(self._current.values()))
+                for bid in failed:
+                    self._current.pop(bid, None)
+                stop = {**self._current, **{b: 0.0 for b in failed}}
+                if mode == "on" and lost > METER_LOST_UNKNOWN_SECONDS:
+                    stop.update({f["id"]: 0.0 for f in ctx.get("followers") or [] if f["id"] not in stop})
+                if delivering:
+                    log.warning("Seguimiento de carga: sin lectura del contador %s -- carga base a 0", host)
+                if delivering or any(k not in self._current for k in stop):
+                    self._apply({k: 0.0 for k in stop}, ctx, "contador sin respuesta")
+                # Ni cargar con un excedente que ya no se sabe si existe.
+                self._apply_charge({k: 0.0 for k, w in list(self._charge_current.items()) if w > 0}, ctx,
+                                   "contador sin respuesta")
             return
         self._last_meter_ts = now
         if meter == self._last_meter:
@@ -571,25 +690,41 @@ class LoadFollower:
         for bid in failed:
             self._current.pop(bid, None)
         followers = ctx.get("followers") or []
+        refusing = {b for b, t in list(self._refusing_since.items()) if now - t >=
+                    (UNRESPONSIVE_AGAIN_S if t - self._back_at.get(b, -RELAPSE_S) < RELAPSE_S else UNRESPONSIVE_S)}
+        refusing |= {b for b, t in list(self._sending.items()) if now - t >= HUNG_ORDER_S}
+        for b in self._benched - refusing:
+            self._back_at[b] = now
+        for b in refusing ^ self._benched:
+            log.warning("[SEGUIMIENTO] %s %s", b, "no acepta ordenes: sus vatios los ponen las demas"
+                        if b in refusing else "vuelve a aceptar ordenes")
+        self._benched = refusing
+        self._cut_mute(meter, now, refusing, ctx)
+        idle = self._idle_units(followers, meter, now)
+        followers = [{**f, "available_wh": 0.0} if f["id"] in refusing or f["id"] in idle else f for f in followers]
         # Fuera del modo real nadie se queda con una carga base puesta. BUG REAL
         # (1-nov): al vencer la prueba el modo paso a sombra y la Ultra X se
         # quedo con 350 W de carga base -- la proxima descarga del plan los
         # habria entregado fijos, sin nadie siguiendo a la casa.
         self._release_missing({f["id"] for f in followers} if mode == "on" else set(), ctx)
         others = ctx.get("others") or []
-        delivered = {k: self._estimate.get(k, v) for k, v in self._current.items()}
+        # 28-dic: el que fallo su ultima orden acaba de salir de `_current` pero
+        # sigue entregando. Sin contarlo, la demanda se quedaba corta en todo lo
+        # que daba y se le mandaba bajar: con un 10 % de ordenes falladas, la casa
+        # compraba el triple de la red.
+        delivered = {k: self._estimate.get(k, v) for k, v in {**{b: 0.0 for b in failed}, **self._current}.items()}
         charging = {k: self._charge_estimate.get(k, 0.0) for k in set(self._charge_current) | set(self._charge_estimate)}
         charge_targets = self._solar_charge_targets(meter, delivered, charging, followers, ctx)
         discharge_allowed = bool(ctx.get("discharge_allowed")) and not any(charge_targets.values())
         # Lo que cargan por alterna las que seguimos tambien lo ve el Shelly como
         # consumo: se descuenta igual que la carga de las demas.
-        args = (meter, delivered, followers, discharge_allowed,
+        args = (self._damped_meter(meter, delivered, now), delivered, followers, discharge_allowed,
                 float(ctx.get("contracted_w") or 0), _num_or(ctx.get("margin_w"), DEFAULT_MARGIN_W),
                 float(ctx.get("other_charging_w") or 0) + sum(charging.values()), others,
                 float(ctx.get("own_charging_w") or 0))
         wanted = wanted_total(*args)
         pool = followers + others
-        self._active = choose_active(wanted, pool, self._active)
+        self._active = self._steady_active(choose_active(wanted, pool, self._active), wanted, pool, now)
         if self._active and now - self._last_swap >= SWAP_MIN_SECONDS:
             swapped = maybe_swap(self._active, pool)
             if set(swapped) != set(self._active):
@@ -629,24 +764,38 @@ class LoadFollower:
             for bid, (due, w) in list(self._verify_due.items()):
                 if now >= due and bid in by_id:
                     del self._verify_due[bid]
-                    current = self._current.get(bid)
-                    if current is None:
+                    if self._current.get(bid) is None:
                         continue
                     # La carga base solo se compara si la orden ya tiene VERIFY_AFTER_S
                     # (si es mas nueva el equipo aun no ha podido aplicarla); las
                     # tareas, siempre.
-                    last_order = (self._orders.get(bid) or [(0.0, current)])[-1][0]
-                    b, check_base = by_id[bid], now - last_order >= VERIFY_AFTER_S
-
-                    def verify_job(b=b, bid=bid, current=current, check_base=check_base):
-                        if not self._verify(b, current, check_base):
+                    # Se mira al EJECUTARSE, no al ponerse en cola: con el Bluetooth lento
+                    # la orden habia cambiado entretanto (o seguia sin mandar), se daba por
+                    # no aplicada y se reenviaba la vieja (REAL 28-dic, en pleno pico).
+                    def verify_job(b=by_id[bid], bid=bid):
+                        current = self._current.get(bid)
+                        if current is None:
+                            return
+                        last = (self._orders.get(bid) or [None])[-1]
+                        check_base = last is None or (last[2] and time.monotonic() - last[0] >= VERIFY_AFTER_S)
+                        ok = self._verify(b, current, check_base)
+                        if ok is None:
+                            # No se pudo leer: sigue sin comprobar, se mira otra vez mas tarde.
+                            self._verify_due.setdefault(bid, (time.monotonic() + VERIFY_UNREAD_RETRY_S, current))
+                        elif not ok:
                             with self._lock:
                                 self._failed.add(bid)   # no aplicada: se vuelve a mandar
+                        elif not check_base:
+                            # Orden aun demasiado nueva: queda sin comprobar. Si era la ultima
+                            # (p. ej. bajar a 0 W) y el equipo la confirmo sin aplicarla, nadie
+                            # volvia a mirar y seguia entregando lo viejo sin limite de tiempo.
+                            self._verify_due.setdefault(bid, (time.monotonic() + VERIFY_AFTER_S, current))
                     self._run_job(bid, verify_job)
         if mode == "on" and self._ensure is not None:
             by_id = {b["id"]: b for b in ctx.get("batteries_cfg") or []}
-            for bid, w in self._current.items():
-                if w > 0 and bid in by_id and now - self._last_ensure.get(bid, 0.0) >= ENSURE_TASKS_SECONDS:
+            for bid, w in list(self._current.items()):
+                if w > 0 and bid in by_id and (bid not in self._last_ensure
+                                                   or now - self._last_ensure[bid] >= ENSURE_TASKS_SECONDS):
                     self._last_ensure[bid] = now
                     self._run_job(bid, lambda b=by_id[bid]: self._ensure(b))
 
@@ -657,6 +806,98 @@ class LoadFollower:
         se le pediria mas y nunca se veria)."""
         return self._learner.get(bid, f"{kind}_up")["ramp"] * POLL_SECONDS * STEP_UP_HEADROOM
 
+    def _damped_meter(self, meter: float, delivered: dict[str, float], now: float) -> float:
+        """El contador, o en pleno vaiven el que daria la demanda media reciente."""
+        demand = meter + sum(delivered.values())
+        self._demand_log = [x for x in self._demand_log if now - x[0] < SWING_WINDOW_S] + [(now, demand)]
+        values = [x[1] for x in self._demand_log]
+        swinging = count_reversals(values, SWING_MIN_W) >= (2 if self._swinging else SWING_REVERSALS)
+        if swinging != self._swinging:
+            self._swinging = swinging
+            log.debug("[SEGUIMIENTO] vaiven %s", "detectado: se sigue la media" if swinging else "calmado")
+        return meter + sum(values) / len(values) - demand if swinging else meter
+
+    def _steady_active(self, chosen: list[str], wanted: float, pool: list[dict], now: float) -> list[str]:
+        """La eleccion de `choose_active`, si se mantiene (ver REMOVE_HOLD_S)."""
+        by_id = {f["id"]: f for f in pool if f["available_wh"] > 0 and f["max_w"] > 0}
+        kept = [a for a in self._active if a in by_id]
+        step = (len(chosen) > len(kept)) - (len(chosen) < len(kept))
+        if not kept or not step or (step > 0 and wanted > ADD_NOW_FRACTION * sum(by_id[a]["max_w"] for a in kept)):
+            self._step_since = None
+            return chosen
+        if step < 0 and wanted < REMOVE_NOW_FRACTION * sum(by_id[a]["max_w"] for a in kept[:-1]):
+            self._step_since = None
+            return chosen
+        if self._step_since is None or self._step_since[0] != step:
+            self._step_since = (step, now)
+        if now - self._step_since[1] < (ADD_HOLD_S if step > 0 else REMOVE_HOLD_S):
+            return kept
+        self._step_since = None
+        return chosen
+
+    def cut_ids(self) -> set[str]:
+        """Las que tienen la descarga cortada porque no aceptan ordenes."""
+        return set(self._cut_ok)
+
+    def mute_ids(self) -> set[str]:
+        """Las apartadas por no aceptar ordenes."""
+        return set(self._benched)
+
+    def _cut_mute(self, meter: float, now: float, refusing: set[str], ctx: dict) -> None:
+        """Corta la que mas entrega de las que no aceptan ordenes si la casa vierte."""
+        self._cut_at = {b: t for b, t in self._cut_at.items() if b in refusing}
+        self._cut_ok &= refusing
+        if meter > -CUT_SPILL_W or not refusing or self._cut is None or ctx.get("mode") != "on":
+            self._spill_since = None
+            return
+        if self._spill_since is None:
+            self._spill_since = now
+        if now - self._spill_since < CUT_AFTER_S:
+            return
+        by_id = {b["id"]: b for b in ctx.get("batteries_cfg") or []}
+        # Lo estimado sale de las ordenes confirmadas; la que no acepta ninguna puede
+        # estar entregando una carga base vieja: cuenta tambien lo que dice ella.
+        gives = {b: self._estimate.get(b, 0.0) for b in refusing}
+        for f in ctx.get("followers") or []:
+            if f["id"] in gives:
+                gives[f["id"]] = max(gives[f["id"]], f.get("grid_w") or 0.0)
+        able = [b for b in refusing if b in by_id and now - self._cut_at.get(b, -CUT_RETRY_S) >= CUT_RETRY_S
+                and (gives[b] >= CUT_SPILL_W or b in self._cut_at)]
+        if not able:
+            return
+        bid = max(able, key=lambda b: gives[b])
+        self._cut_at[bid] = self._spill_since = now
+
+        def cut_job(bid=bid, b=by_id[bid]):
+            ok = self._cut(b)
+            log.warning("[SEGUIMIENTO] %s no acepta ordenes y la casa vierte %.0f W: descarga %s", b.get("name", bid),
+                        -meter, "cortada por la nube" if ok else "sin poder cortar")
+            if ok:
+                self._cut_ok.add(bid)
+                self._orders.setdefault(bid, []).append([time.monotonic(), 0.0, True])
+                self._last_ensure.pop(bid, None)     # en cuanto vuelva a entregar, rehacer sus tareas
+        # En su propio hilo: el del equipo puede estar esperando a una orden colgada.
+        self._run_job(f"{bid}/corte", cut_job)
+
+    def _idle_units(self, followers: list[dict], meter: float, now: float) -> set[str]:
+        """Equipos apartados por no entregar nada de lo que se les pide."""
+        for f in followers:
+            bid, own, order = f["id"], f.get("grid_w"), self._current.get(f["id"], 0.0)
+            if own is None or order < IDLE_MIN_ORDER_W or own > 0.1 * order:
+                self._idle_since.pop(bid, None)
+                continue
+            seen = self._idle_since.setdefault(bid, [now, 0.0, 0.0])
+            seen[1] += meter
+            seen[2] += 1
+            if now - seen[0] >= IDLE_S:
+                self._idle_since.pop(bid, None)
+                if seen[1] / seen[2] < IDLE_MIN_BOUGHT_W:
+                    continue
+                self._idle_until[bid] = now + IDLE_REST_S
+                log.warning("[SEGUIMIENTO] %s acepta %.0f W pero no entrega nada: %d min sin contar con ella",
+                            bid, order, IDLE_REST_S // 60)
+        return {b for b, t in self._idle_until.items() if now < t}
+
     def _solar_charge_targets(self, meter: float, delivered: dict[str, float], charging: dict[str, float],
                               followers: list[dict], ctx: dict) -> dict[str, float]:
         """Limite de carga de cada seguidor con el excedente de ahora (todas a 0
@@ -665,15 +906,15 @@ class LoadFollower:
         on = (self._charge is not None and (ctx.get("mode") or "off") == "on"
               and ctx.get("solar_charge", True) and not ctx.get("grid_charge_now"))
         if not on:
-            return {bid: 0.0 for bid, w in self._charge_current.items() if w > 0}
+            return {bid: 0.0 for bid, w in list(self._charge_current.items()) if w > 0}
         net = house_net_w(meter, delivered, charging)
-        charging_now = any(w > 0 for w in self._charge_current.values())
+        charging_now = any(w > 0 for w in list(self._charge_current.values()))
         if not charging_now:
             now = time.monotonic()
             # Un vertido mientras alguna descarga o acaba de descargar es exceso
             # de la DESCARGA (p.ej. un relevo de unidades, 3-nov 08:22: -350 W),
             # no sol: lo que toca es reducirla, no cargar.
-            discharging = any(w > 0 for w in self._current.values()) or any(w > 1 for w in delivered.values())
+            discharging = any(w > 0 for w in list(self._current.values())) or any(w > 1 for w in delivered.values())
             if discharging or -net < SOLAR_CHARGE_START_W:
                 self._surplus_since = None
                 return {}
@@ -688,7 +929,7 @@ class LoadFollower:
         # Subida limitada (como la descarga): no perseguir un claro corto de sol.
         targets = {k: min(v, charging.get(k, 0.0) + self._step_up_w(k, "charge")) if v > charging.get(k, 0.0) else v
                    for k, v in targets.items()}
-        for bid, w in self._charge_current.items():
+        for bid, w in list(self._charge_current.items()):
             if w > 0 and bid not in targets:
                 targets[bid] = 0.0
         return targets
@@ -729,10 +970,16 @@ class LoadFollower:
             log.info("[SEGUIMIENTO CARGA SOLAR] %s -> %s", why, ", ".join(
                 f"{(by_id.get(b) or {}).get('name', b)} {w:.0f} W" for b, w in targets.items()))
 
+    def charge_stopped(self, bid: str) -> None:
+        """El plan le ha parado la carga (confirmado): lo que se estimaba que cargaba ya
+        no es consumo de la casa."""
+        if self._charge_estimate.get(bid, 0.0) > 0 and not self._charge_current.get(bid):
+            self._charge_orders.setdefault(bid, []).append((time.monotonic(), 0.0))
+
     def solar_charging_ids(self) -> set[str]:
         """Seguidores que estan cargando ahora con excedente: el plan no les
         manda ordenes de carga/descarga mientras tanto."""
-        return {bid for bid, w in self._charge_current.items() if w > 0}
+        return {bid for bid, w in list(self._charge_current.items()) if w > 0}
 
     def _worker(self, bid: str) -> _Worker:
         if bid not in self._workers:
@@ -783,20 +1030,45 @@ class LoadFollower:
             if b is None:
                 continue
 
-            def send_job(b=b, bid=bid, w=w):
-                if not self._send(b, w):
-                    log.warning("[SEGUIMIENTO] %s: no se pudo aplicar la carga base de %.0f W -- se reintenta",
-                                b.get("name", bid), w)
+            if bid in self._benched and time.monotonic() - self._tried_at.get(bid, -BENCHED_RETRY_S) < BENCHED_RETRY_S:
+                with self._lock:
+                    self._failed.add(bid)       # sigue pendiente, y contando lo que entrega
+                continue
+            self._tried_at[bid] = time.monotonic()
+            order = [time.monotonic(), w, False]      # cuando, vatios, confirmada
+
+            def send_job(b=b, bid=bid, w=w, order=order):
+                self._sending[bid] = time.monotonic()
+                try:
+                    ok = self._send(b, w)
+                finally:
+                    self._sending.pop(bid, None)
+                if ok:
+                    # Si tardo en llegarle, cuenta desde ahora, no desde que se pidio.
+                    delay = self._learner.get(bid, "base_up")["delay"]
+                    order[0] = max(order[0], time.monotonic() - delay)
+                    order[2] = True
+                    self._refusing_since.pop(bid, None)
+                    self._refused_log.pop(bid, None)
+                else:
+                    self._refusing_since.setdefault(bid, order[0])
+                    if time.monotonic() - self._refused_log.get(bid, -REFUSED_LOG_S) >= REFUSED_LOG_S:
+                        self._refused_log[bid] = time.monotonic()
+                        log.warning("[SEGUIMIENTO] %s: no se pudo aplicar la carga base de %.0f W -- se reintenta",
+                                    b.get("name", bid), w)
                     with self._lock:
                         self._failed.add(bid)
             # Se da por enviada al ponerla en cola; si el equipo no la confirma,
             # el hilo la marca como fallida y la verificacion la detecta.
             self._run_base(bid, send_job)
             self._learner.order(bid, "base", time.monotonic(), self._estimate.get(bid, self._current.get(bid, 0.0)), w)
-            self._orders.setdefault(bid, []).append((time.monotonic(), w))
+            self._orders.setdefault(bid, []).append(order)
+            del self._orders[bid][:-300]      # equipo que no confirma ninguna: que no crezca sin fin
             # No se reprograma una verificacion pendiente: mandando cada
             # segundo no llegaria nunca.
-            self._verify_due.setdefault(bid, (time.monotonic() + VERIFY_AFTER_S, w))
+            due = time.monotonic() + VERIFY_AFTER_S
+            if self._verify_due.get(bid, (due + 1, 0))[0] > due:
+                self._verify_due[bid] = (due, w)
             self._current[bid] = w
             self._followed.add(bid)
         now = time.monotonic()
@@ -816,43 +1088,99 @@ class LoadFollower:
         self._last_advance = now
         for kind, orders, estimate in (("base", self._orders, self._estimate),
                                        ("charge", self._charge_orders, self._charge_estimate)):
-            for bid, history in orders.items():
+            for bid, history in list(orders.items()):
                 up, down = self._learner.get(bid, f"{kind}_up"), self._learner.get(bid, f"{kind}_down")
                 applied_up = applied_down = None
-                for ts, w in history:
+                # La carga base solo cuenta cuando el equipo la ha confirmado: mientras
+                # sigue en vuelo, o si falla, entrega lo de la anterior.
+                done = [o for o in list(history) if kind != "base" or o[2]]
+                for ts, w, *_ in done:
                     if ts <= now - up["delay"]:
                         applied_up = w
                     if ts <= now - down["delay"]:
                         applied_down = w
                 # Solo hace falta la ultima orden ya aplicada y las posteriores.
                 keep_after = now - max(up["delay"], down["delay"])
-                while len(history) > 1 and history[1][0] <= keep_after:
-                    history.pop(0)
+                last = next((o for o in reversed(done) if o[0] <= keep_after), None)
+                if last is not None:
+                    del history[:history.index(last)]
                 est = estimate.get(bid, 0.0)
                 if applied_up is not None and applied_up > est:
                     estimate[bid] = min(applied_up, est + up["ramp"] * dt)
                 elif applied_down is not None and applied_down < est:
                     estimate[bid] = max(applied_down, est - down["ramp"] * dt)
 
-    def _release_missing(self, still: set[str], ctx: dict) -> None:
+    def _queue_release(self, bid: str, b: dict) -> None:
+        """Manda la liberacion (carga base a 0) en el hilo del equipo. Si tras
+        RELEASE_ATTEMPTS no se confirma, queda pendiente y se reintenta cada
+        RELEASE_PENDING_RETRY_S (ver _retry_pending_releases)."""
+        if self._release is None:
+            return
+        with self._lock:
+            if bid in self._release_inflight:
+                return
+            self._release_inflight.add(bid)
+        name = b.get("name", bid)
+
+        def release_job(b=b, bid=bid, name=name):
+            ok = False
+            try:
+                for attempt in range(RELEASE_ATTEMPTS):
+                    if self._release(b):
+                        ok = True
+                        break
+                    if attempt + 1 < RELEASE_ATTEMPTS:
+                        time.sleep(RELEASE_RETRY_S)
+            finally:
+                with self._lock:
+                    self._release_inflight.discard(bid)
+                    was_pending = bid in self._pending_release
+                    if ok:
+                        self._pending_release.pop(bid, None)
+                    else:
+                        self._pending_release[bid] = (b, time.monotonic() + RELEASE_PENDING_RETRY_S)
+                if ok and was_pending:
+                    log.info("[SEGUIMIENTO] %s: liberada por fin (carga base confirmada a 0)", name)
+                elif not ok:
+                    (log.info if was_pending else log.warning)(
+                        "[SEGUIMIENTO] %s: no se pudo liberar tras %d intentos (carga base sin confirmar a 0) "
+                        "-- se reintenta cada %.0f s", name, RELEASE_ATTEMPTS, RELEASE_PENDING_RETRY_S)
+        self._run_job(bid, release_job)
+
+    def _retry_pending_releases(self, still: set[str]) -> None:
+        now = time.monotonic()
+        with self._lock:
+            items = list(self._pending_release.items())
+        for bid, (b, due) in items:
+            if bid in still:
+                # Vuelve a seguir a la casa: su carga base la fija el seguimiento.
+                with self._lock:
+                    self._pending_release.pop(bid, None)
+                continue
+            if now >= due:
+                self._queue_release(bid, b)
+
+    def _release_missing(self, still: set[str], ctx: dict, off: bool = False) -> None:
         """Las baterias que seguian y ya no: a 0 y devueltas al planificador."""
         by_id = {b["id"]: b for b in ctx.get("batteries_cfg") or []}
-        for bid in [x for x in self._followed if x not in still]:
+        self._retry_pending_releases(still)
+        # BUG REAL (28-dic, simulado): la que cargaba con excedente al apagar el seguimiento se
+        # quedaba apuntada como "cargando" y el plan no volvia a mandarle nada; y la borrada de la
+        # configuracion seguia cargando o descargando sin que nadie la parase.
+        charging = [x for x, w in list(self._charge_current.items()) if w > 0 and x not in still
+                    and (off or not (by_id.get(x) or {}).get("ecoflow_ble_address"))]
+        for bid in charging:
+            self._charge_current.pop(bid, None)
+            self._charge_orders.setdefault(bid, []).append((time.monotonic(), 0.0))
+        for bid in {*(x for x in self._followed if x not in still), *charging}:
             b = by_id.get(bid)
+            if not (b or {}).get("ecoflow_ble_address"):
+                b = self._last_cfg.get(bid) or b
             if b is not None and self._release is not None:
                 # Ninguna carga base pendiente puede mandarse ya despues de liberar.
                 if bid in self._workers:
                     self._workers[bid].cancel_base()
-
-                def release_job(b=b):
-                    for attempt in range(RELEASE_ATTEMPTS):
-                        if self._release(b):
-                            return
-                        if attempt + 1 < RELEASE_ATTEMPTS:
-                            time.sleep(RELEASE_RETRY_S)
-                    log.warning("[SEGUIMIENTO] %s: no se pudo liberar tras %d intentos (carga base sin confirmar a 0)",
-                                b.get("name", b.get("id")), RELEASE_ATTEMPTS)
-                self._run_job(bid, release_job)
+                self._queue_release(bid, b)
             if True:
                 self._followed.discard(bid)
                 self._current.pop(bid, None)

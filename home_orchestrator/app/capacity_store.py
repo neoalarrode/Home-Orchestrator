@@ -18,6 +18,7 @@ import logging
 import os
 import statistics
 import threading
+import time
 
 import json_store
 
@@ -48,6 +49,10 @@ MAX_OBSERVATIONS = 12  # ventana de observaciones recientes que se conservan
 # existe para detectar.
 MIN_PLAUSIBLE_CAPACITY_RATIO = 0.15
 MAX_PLAUSIBLE_CAPACITY_RATIO = 4.0
+
+# Mas de esto sin ver la bateria (HO parado, bateria sin contestar): su carga ha
+# cambiado sin energia contada y el segmento en curso no vale.
+MAX_GAP_SECONDS = 300.0
 
 _lock = threading.RLock()
 
@@ -126,9 +131,30 @@ def _close_segment(entry: dict, current_soc_pct: float, declared_capacity_wh: fl
         entry[key] = entry[key][-MAX_OBSERVATIONS:]
 
 
+def seen(battery_id: str, now_ts: float | None = None) -> None:
+    """La bateria contesta pero esta en reposo: no es un hueco."""
+    now_ts = time.time() if now_ts is None else now_ts
+    with _lock:
+        data = _load()
+        entry = data.get(battery_id)
+        if isinstance(entry, dict):
+            _drop_after_gap(entry, now_ts)
+            entry["last_ts"] = now_ts
+            _save(data)
+
+
+def _drop_after_gap(entry: dict, now_ts: float) -> bool:
+    last = entry.get("last_ts")
+    if last is None or 0 <= now_ts - float(last) <= MAX_GAP_SECONDS:
+        return False
+    entry["segment_action"], entry["segment_start_soc"], entry["segment_energy_wh"] = None, None, 0.0
+    return True
+
+
 def update(battery_id: str, battery_name: str, soc_pct: float | None,
            action: str | None, energy_wh_this_cycle: float,
-           declared_capacity_wh: float = 0.0, legacy_id: str | None = None) -> None:
+           declared_capacity_wh: float = 0.0, legacy_id: str | None = None,
+           now_ts: float | None = None) -> None:
     """
     Llamar una vez por ciclo con el SOC actual (%), la accion real de ESTA
     bateria ahora mismo ("charge" | "discharge" | None) y la energia (Wh,
@@ -145,6 +171,7 @@ def update(battery_id: str, battery_name: str, soc_pct: float | None,
     """
     if soc_pct is None:
         return
+    now_ts = time.time() if now_ts is None else now_ts
     # BUG REAL: lectura-modificacion-escritura sin `_lock` envolviendo todo
     # el ciclo (ver el mismo arreglo en lifetime_store.accumulate) -- dos
     # llamadas casi simultaneas pueden perder un segmento entero de
@@ -176,6 +203,10 @@ def update(battery_id: str, battery_name: str, soc_pct: float | None,
             entry["observations_charge"], entry["observations_discharge"] = [], []
             entry["segment_action"], entry["segment_start_soc"], entry["segment_energy_wh"] = None, None, 0.0
             entry["measure_version"] = MEASURE_VERSION
+
+        if _drop_after_gap(entry, now_ts):
+            energy_wh_this_cycle = 0.0   # el segmento nuevo empieza en el SOC de ahora
+        entry["last_ts"] = now_ts
 
         if action != entry["segment_action"]:
             _close_segment(entry, soc_pct, declared_capacity_wh, battery_name)

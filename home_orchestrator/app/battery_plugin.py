@@ -13,6 +13,7 @@ fachada sobre codigo que ya esta en produccion, no una reescritura.
 
 from __future__ import annotations
 
+import device_registry
 import json_store
 import main as battery_main
 from plugin_base import Plugin
@@ -29,6 +30,12 @@ class BatteryPlugin(Plugin):
 
     def start_background_threads(self) -> None:
         battery_main.start_background_threads()
+        device_registry.register_provider("battery", self)
+
+    def make_room(self, who: str, watts: float) -> None:
+        """Otro plugin va a encender `watts`: baja antes la carga de las
+        baterias si no cabe, esperando lo justo (ver power_reserve.py)."""
+        battery_main._power_reserve.wait(who, watts)
 
     def shutdown(self) -> None:
         # Los acumulados (energia, ahorro, historico...) viven en memoria y se

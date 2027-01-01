@@ -238,10 +238,16 @@ class EcoFlowCloudClient:
         self._lock = threading.Lock()
         self._live_state: dict[str, dict] = {}          # sn -> propiedades mergeadas
         self._live_state_ts: dict[str, float] = {}       # sn -> ultimo mensaje recibido
+        # sn -> lo recibido desde que volvio tras un hueco largo, mientras el
+        # resto de lo recordado siga siendo de antes del hueco.
+        self._since_gap: dict[str, dict] = {}
         self._all_timer_task: dict[str, dict] = {}        # main_sn -> ultima allTimerTask completa
         self._all_timer_task_ts: dict[str, float] = {}
         self._pending_acks: dict[int, threading.Event] = {}
         self._pending_results: dict[int, dict] = {}
+        # Las tareas se cambian leyendo la programacion entera del grupo y
+        # reenviandola: de una en una por grupo.
+        self._task_locks: dict[str, threading.Lock] = {}
         self._subscribed_sns: set[str] = set()
         self._client = None
         self._username = None
@@ -365,6 +371,17 @@ class EcoFlowCloudClient:
         with self._lock:
             state = self._live_state.setdefault(sn, {})
             relevant = self._is_relevant_change(sn, payload)
+            # BUG (30-dic, simulado): MQTT solo manda lo que cambia. Tras un
+            # corte largo, el primer mensaje suelto (una temperatura) daba por
+            # fresco TODO lo recordado, SOC incluido: el de antes del corte
+            # valia hasta el siguiente cambio de 1 % (nunca, si la bateria se
+            # habia llenado mientras tanto).
+            last_ts = self._live_state_ts.get(sn)
+            if state and last_ts is not None and time.time() - last_ts > LIVE_STATE_STALE_SECONDS:
+                self._since_gap[sn] = {}
+                self._rest_fallback_last_call.pop(sn, None)
+            if sn in self._since_gap:
+                self._since_gap[sn].update(payload)
             state.update(payload)
             self._live_state_ts[sn] = time.time()
             first_timer_task = "allTimerTask" in payload and sn not in self._all_timer_task
@@ -447,8 +464,11 @@ class EcoFlowCloudClient:
         with self._lock:
             ts = self._live_state_ts.get(sn)
             mqtt_state = dict(self._live_state.get(sn, {})) if ts is not None and (time.time() - ts) <= LIVE_STATE_STALE_SECONDS else None
+            pending_refresh = sn in self._since_gap
 
-        if mqtt_state is not None:
+        # Con datos de antes de un hueco se pregunta por REST; si no contesta,
+        # se sigue con lo que haya.
+        if mqtt_state is not None and not pending_refresh:
             has_required = required_fields is None or any(mqtt_state.get(f) is not None for f in required_fields)
             if has_required:
                 return mqtt_state
@@ -459,9 +479,33 @@ class EcoFlowCloudClient:
             return mqtt_state  # lo que hubiera de MQTT (puede ser None), no se reintenta REST todavia
         self._rest_fallback_last_call[sn] = now
         rest_state = get_quota_all(self.access_key, self.secret_key, sn)
-        if rest_state and mqtt_state:
-            return {**mqtt_state, **rest_state}  # se completa, no se pierde lo que ya traia MQTT
-        return rest_state or mqtt_state
+        if rest_state:
+            # BUG REAL (11-dic, STREAM Ultra X): lo traido por REST solo se
+            # devolvia en ESTA llamada, sin guardarse. Como MQTT solo reenvia
+            # los campos que cambian y el SOC varia despacio, en los 20 s de
+            # enfriamiento cada ciclo volvia a ver el estado MQTT SIN SOC ->
+            # "sensor de SOC no disponible" -> bateria omitida del plan, varias
+            # veces por minuto. Se fusiona en la misma cache que alimenta MQTT
+            # (que tambien hace `update`), asi el campo se conserva y MQTT lo
+            # sigue actualizando cuando cambie.
+            with self._lock:
+                cached = self._live_state.setdefault(sn, {})
+                since_gap = self._since_gap.pop(sn, None)
+                if since_gap is None and (ts is None or now - ts > LIVE_STATE_STALE_SECONDS) \
+                        and self._live_state_ts.get(sn) == ts:
+                    since_gap = {}
+                if since_gap is not None:
+                    # Lo anterior al hueco se tira: `bmsBattSoc` solo llega por
+                    # MQTT y manda sobre el `cmsBattSoc` del REST, asi que
+                    # fusionando seguia ganando el SOC viejo.
+                    cached.clear()
+                    cached.update(rest_state)
+                    cached.update(since_gap)
+                else:
+                    cached.update(rest_state)
+                self._live_state_ts[sn] = now
+                return dict(cached)
+        return mqtt_state
 
     def get_all_timer_task(self, main_sn: str, member_sns: tuple[str, ...] = ()) -> dict | None:
         """La lista de tareas es del grupo y la publica cualquiera de sus
@@ -499,7 +543,33 @@ class EcoFlowCloudClient:
             return False
         return bool(result and result.get("configOk"))
 
-    def set_charging_task(
+    def _task_lock(self, main_sn: str) -> threading.Lock:
+        with self._lock:
+            return self._task_locks.setdefault(main_sn, threading.Lock())
+
+    def _publish_tasks(self, main_sn: str, tasks: dict) -> bool:
+        """Manda la programacion entera y, si el equipo la acepta, la recuerda.
+        BUG (28-dic, simulado): se esperaba a que el equipo la publicase de vuelta;
+        la orden siguiente partia de la copia vieja y deshacia la anterior ("carga
+        off" y enseguida "descarga a 0 W" dejaba la carga otra vez encendida)."""
+        if not self._publish_set(main_sn, {"cfgAllTimerTask": tasks}):
+            return False
+        with self._lock:
+            self._all_timer_task[main_sn] = copy.deepcopy(tasks)
+            self._all_timer_task_ts[main_sn] = time.time()
+        return True
+
+    def set_charging_task(self, main_sn: str, *args, **kwargs) -> bool:
+        with self._task_lock(main_sn):
+            return self._set_charging_task(main_sn, *args, **kwargs)
+
+    def set_discharging_task(self, main_sn: str, *args, **kwargs) -> bool:
+        """Misma logica que `set_charging_task` pero para la tarea de
+        descarga (compartida por todo el grupo, no por bateria)."""
+        with self._task_lock(main_sn):
+            return self._set_discharging_task(main_sn, *args, **kwargs)
+
+    def _set_charging_task(
         self, main_sn: str, battery_sn: str,
         enable: bool | None = None, power_limit_w: float | None = None, target_soc: float | None = None,
     ) -> bool:
@@ -535,13 +605,11 @@ class EcoFlowCloudClient:
             dev_entry["chgFromGridPowerLimited"] = int(power_limit_w)
         if target_soc is not None:
             dev_entry["targetSoc"] = int(target_soc)
-        return self._publish_set(main_sn, {"cfgAllTimerTask": current})
+        return self._publish_tasks(main_sn, current)
 
-    def set_discharging_task(
+    def _set_discharging_task(
         self, main_sn: str, enable: bool | None = None, power_limit_w: float | None = None,
     ) -> bool:
-        """Misma logica que `set_charging_task` pero para la tarea de
-        descarga (compartida por todo el grupo, no por bateria)."""
         current = self.get_all_timer_task(main_sn)
         if current is None:
             log.warning(f"No hay allTimerTask conocida de {main_sn} todavia, no se manda el comando")
@@ -553,7 +621,7 @@ class EcoFlowCloudClient:
             task["isEnable"] = enable
         if power_limit_w is not None:
             task["homeNeedPowerLimited"] = int(power_limit_w)
-        return self._publish_set(main_sn, {"cfgAllTimerTask": current})
+        return self._publish_tasks(main_sn, current)
 
     def set_simple(self, main_sn: str, key: str, value) -> bool:
         """Para los comandos SI documentados y ya de un solo campo

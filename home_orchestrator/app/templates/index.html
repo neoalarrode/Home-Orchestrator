@@ -315,6 +315,11 @@
   <div id="climate-orchestrator-status"></div>
 </div>
 
+<div class="card" id="lighting-power-card" style="display:none">
+  <h2><span data-i18n="card_lighting_title">Iluminación</span> <span class="hint" data-i18n="card_lighting_hint">según el modelo y el brillo de cada luz encendida</span></h2>
+  <div id="lighting-power-status"></div>
+</div>
+
 </div>
 
 <div class="tab-panel" data-tab="prevision">
@@ -514,7 +519,7 @@
       <div>
         <label data-i18n="label_hours_punta">Horas punta (laborables)</label><input id="t-punta-periods" placeholder="10-14,18-22">
         <label data-i18n="label_hours_llano">Horas llano (laborables)</label><input id="t-llano-periods" placeholder="8-10,14-18,22-24">
-        <div class="checkline"><input id="t-weekend" type="checkbox"><label data-i18n="label_weekend_valle">Fin de semana = valle todo el día</label></div>
+        <div class="checkline"><input id="t-weekend" type="checkbox"><label data-i18n="label_weekend_valle">Fin de semana y festivos nacionales = valle todo el día</label></div>
       </div>
     </div>
   </div>
@@ -982,7 +987,7 @@ es: {
   opt_fixed: "Precios fijos (punta / llano / valle)", opt_pvpc: "PVPC dinámico (sensor de Home Assistant)",
   label_price_punta: "Precio punta (€/kWh)", label_price_llano: "Precio llano (€/kWh)", label_price_valle: "Precio valle (€/kWh)",
   label_hours_punta: "Horas punta (laborables)", label_hours_llano: "Horas llano (laborables)",
-  label_weekend_valle: "Fin de semana = valle todo el día",
+  label_weekend_valle: "Fin de semana y festivos nacionales = valle todo el día",
   label_pvpc_sensor: "Sensor PVPC de Home Assistant",
   help_pvpc: "Se usa el precio real hora a hora. Los tramos punta/llano/valle se calculan solos comparando el precio de cada hora con el resto del día (el tercio más barato = valle, el más caro = punta).",
 
@@ -1153,6 +1158,8 @@ es: {
   deferrable_disabled: "desactivada", deferrable_scheduled: "Programado",
   deferrable_interruptible_badge: "interrumpible",
 
+  card_lighting_title: "Iluminación", card_lighting_hint: "según el modelo y el brillo de cada luz encendida",
+  lighting_power_now: "{w} W ahora mismo en luces",
   card_climate_title: "Climate Orchestrator",
   card_climate_hint: "detectado automáticamente, sin configurar nada aquí",
   climate_zones_detected_one: "{n} zona detectada · {w} W ahora mismo",
@@ -1331,7 +1338,7 @@ en: {
   opt_fixed: "Fixed prices (peak / mid-peak / off-peak)", opt_pvpc: "Dynamic PVPC (Home Assistant sensor)",
   label_price_punta: "Peak price (€/kWh)", label_price_llano: "Mid-peak price (€/kWh)", label_price_valle: "Off-peak price (€/kWh)",
   label_hours_punta: "Peak hours (weekdays)", label_hours_llano: "Mid-peak hours (weekdays)",
-  label_weekend_valle: "Weekend = off-peak all day",
+  label_weekend_valle: "Weekends and national holidays = off-peak all day",
   label_pvpc_sensor: "Home Assistant PVPC sensor",
   help_pvpc: "The real hour-by-hour price is used. Peak/mid-peak/off-peak tiers are worked out automatically by comparing each hour's price against the rest of the day (cheapest third = off-peak, priciest = peak).",
 
@@ -1502,6 +1509,8 @@ en: {
   deferrable_disabled: "disabled", deferrable_scheduled: "Scheduled",
   deferrable_interruptible_badge: "interruptible",
 
+  card_lighting_title: "Lighting", card_lighting_hint: "from the model and brightness of each light that is on",
+  lighting_power_now: "{w} W in lights right now",
   card_climate_title: "Climate Orchestrator",
   card_climate_hint: "auto-detected, nothing to configure here",
   climate_zones_detected_one: "{n} zone detected · {w} W right now",
@@ -1690,6 +1699,8 @@ async function onLangChange() {
   // navegador), para que no haga falta volver a elegirlo cada vez que se
   // entra desde otro sitio.
   if (cfg) {
+    await refreshCfgFromServer();
+    cfg.general.language = chosen;
     try {
       await fetch('api/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(cfg) });
     } catch (err) { /* si falla el guardado, el idioma sigue aplicado en esta sesion igualmente */ }
@@ -1875,6 +1886,17 @@ function toast(msg) {
   setTimeout(() => el.classList.remove('show'), 2200);
 }
 
+// La configuracion que haya AHORA en el servidor (si contesta): esta pagina puede llevar
+// horas abierta, y al guardar se manda entera -- deshacia lo cambiado desde otro sitio.
+async function refreshCfgFromServer() {
+  try {
+    const res = await fetch('api/config');
+    if (!res.ok) return;
+    const fresh = await res.json();
+    if (fresh && fresh.general && fresh.tariff) cfg = fresh;
+  } catch (err) { /* sin respuesta: se sigue con la que habia */ }
+}
+
 async function loadConfig() {
   try {
     const res = await fetch('api/config');
@@ -1990,6 +2012,7 @@ function renderGrafanaSyncState(lastSync, lastError) {
 }
 
 async function saveGrafanaConfig() {
+  await refreshCfgFromServer();
   cfg.grafana_url = document.getElementById('grafana-url').value.trim();
   cfg.grafana_token = document.getElementById('grafana-token').value.trim();
   try {
@@ -2863,6 +2886,7 @@ async function saveConfig() {
   const llanoPeriods = parsePeriodsStrict(document.getElementById('t-llano-periods').value);
   if (puntaPeriods === null || llanoPeriods === null) { toast(t('error_periods_invalid')); return; }
 
+  await refreshCfgFromServer();
   cfg.tariff.mode = document.getElementById('t-mode').value;
   cfg.tariff.punta_price = parseFloat(document.getElementById('t-punta').value);
   cfg.tariff.llano_price = parseFloat(document.getElementById('t-llano').value);
@@ -2982,6 +3006,7 @@ function renderStatus(status) {
   renderBatteryBreakdown(status.distribution);
   renderDeferrableStatus();
   renderClimateOrchestratorStatus(status.climate_orchestrator);
+  renderLightingPower(status.lighting);
 
   const dateLocale = currentLang === 'en' ? 'en-GB' : 'es-ES';
   const tbody = document.querySelector('#plan-table tbody');
@@ -3410,6 +3435,20 @@ function renderDeferrableStatus() {
 // (ver climate_link.py) — la tarjeta entera se queda oculta hasta que
 // aparezca al menos una zona, para no mostrar una tarjeta vacia a quien
 // no lo tenga instalado.
+function renderLightingPower(data) {
+  const zones = (data && data.zones) || [];
+  document.getElementById('lighting-power-card').style.display = zones.length ? '' : 'none';
+  if (!zones.length) return;
+  const rows = [...zones].sort((a, b) => b.power_w - a.power_w).map(z => `
+    <div class="battery-mini">
+      <div class="bm-name">${escapeHtml(z.name)}</div>
+      <span class="bm-status ${z.power_w > 0 ? 'charge' : 'idle'}">${z.power_w.toFixed(1)} W${(z.behind || []).filter(g => g.power_w > 0).map(g => ` (${g.power_w.toFixed(1)} W → ${escapeHtml(g.name || '')})`).join('')}</span>
+    </div>`).join('');
+  document.getElementById('lighting-power-status').innerHTML = `
+    <p class="help" style="margin-bottom:10px">${t('lighting_power_now', { w: data.total_w.toFixed(1) })}</p>
+    <div class="battery-row">${rows}</div>`;
+}
+
 function renderClimateOrchestratorStatus(climateData) {
   const card = document.getElementById('climate-orchestrator-card');
   const host = document.getElementById('climate-orchestrator-status');

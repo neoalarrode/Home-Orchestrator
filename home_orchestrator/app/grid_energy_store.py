@@ -71,7 +71,7 @@ def _naive_local(dt: datetime) -> datetime:
     en que cada llamante use la convencion correcta.
     """
     if dt.tzinfo is not None:
-        return dt.astimezone().replace(tzinfo=None)
+        return datetime.fromtimestamp(dt.timestamp())   # conserva `fold` (hora repetida)
     return dt
 
 
@@ -112,7 +112,12 @@ def accumulate(now: datetime, imported_w: float | None, exported_w: float | None
                 # toma como local con su horario de verano): restando las naive,
                 # el adelanto de hora de marzo daba 1 h de mas y entraba en el
                 # margen de 2 h como consumo.
-                dt_hours = max(0.0, (now.astimezone() - last.astimezone()).total_seconds()) / 3600.0
+                elapsed_s = (now.astimezone() - last.astimezone()).total_seconds()
+                # En octubre la hora repetida pierde su marca al guardarse en texto y
+                # salia 1 h de mas: el instante absoluto no tiene esa ambiguedad.
+                if data.get("last_ts") is not None and data.get("last_ts_for") == last_iso:
+                    elapsed_s = now.timestamp() - float(data["last_ts"])
+                dt_hours = max(0.0, elapsed_s) / 3600.0
                 if dt_hours <= MAX_INTEGRATION_GAP_HOURS:
                     # Se acota el signo: estos dos acumulados se publican como
                     # `total_increasing` y HA interpreta un `total_increasing`
@@ -131,6 +136,7 @@ def accumulate(now: datetime, imported_w: float | None, exported_w: float | None
             except ValueError:
                 pass
         data["last_update"] = now.isoformat()
+        data["last_ts"], data["last_ts_for"] = now.timestamp(), data["last_update"]
         _save(data)
         return data
 

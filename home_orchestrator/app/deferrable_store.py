@@ -49,6 +49,9 @@ MAX_PLAUSIBLE_SESSION_MINUTES = 360  # 6h, generoso para cualquier programa dome
 _lock = threading.RLock()
 
 
+NEW_PROGRAM_GAP_SECONDS = 900   # mas parada que cualquier pausa: lo siguiente es otro programa
+
+
 def _default_session() -> dict:
     return {
         "active_since": None, "active_energy_wh": 0.0, "no_surplus_streak": 0,
@@ -69,8 +72,13 @@ def _default_session() -> dict:
         # (p.ej. un termo, que enciende y apaga solo segun necesita calentar
         # mientras nuestro switch se lo permite) no depende de esto: puede
         # cortarse en cualquier momento sin problema.
-        "history_wh": [], "history_minutes": [],
+        "history_wh": [], "history_minutes": [], "history_rev": HISTORY_REV,
     }
+
+
+HISTORY_REV = 2
+# Por debajo de esta media, y sin haberlo visto trabajar, es el reposo del aparato.
+STANDBY_W = 10.0
 
 
 def _default() -> dict:
@@ -83,6 +91,13 @@ def _load() -> dict:
         return _default()
     data.setdefault("schedules", {})
     data.setdefault("sessions", {})
+    for sess in data["sessions"].values():
+        # Las muestras anteriores a HISTORY_REV se midieron mal (programas
+        # cortados o cogidos a medias: el lavavajillas "gastaba" 88 Wh, cuando
+        # gasta ~1.000). Se descartan una vez y se vuelve a aprender.
+        if isinstance(sess, dict) and sess.get("history_rev") != HISTORY_REV:
+            sess["history_wh"], sess["history_minutes"] = [], []
+            sess["history_rev"] = HISTORY_REV
     return data
 
 
@@ -137,6 +152,20 @@ def truncate_occurrence_now(load_id: str, now: datetime) -> None:
         _save(data)
 
 
+def mark_ran(load_id: str, now: datetime) -> None:
+    """La ventana activa ya no cuenta como perdida: la carga se ha encendido (o el
+    usuario la tiene desactivada a proposito). Ver deferrable_scheduler._missed."""
+    with _lock:
+        data = _load()
+        changed = False
+        for occ in (data["schedules"].get(load_id) or {}).get("occurrences", []):
+            if occ.get("ran") is False and \
+                    datetime.fromisoformat(occ["start"]) <= now < datetime.fromisoformat(occ["end"]):
+                occ["ran"] = changed = True
+        if changed:
+            _save(data)
+
+
 def seconds_without_surplus(load_id: str, has_surplus: bool, now: datetime) -> float:
     """Segundos SEGUIDOS que esta carga lleva sin el excedente solar que
     justificaba su ventana (0 si ahora mismo lo hay).
@@ -168,7 +197,9 @@ def seconds_without_surplus(load_id: str, has_surplus: bool, now: datetime) -> f
             return 0.0
 
 
-def record_session_start(load_id: str, now: datetime) -> None:
+def record_session_start(load_id: str, now: datetime, already_running: bool = False) -> None:
+    """`already_running`: el aparato ya estaba trabajando al abrirse la ventana
+    (lo habia puesto el usuario). No es una activacion de la app."""
     with _lock:
         data = _load()
         sess = data["sessions"].setdefault(load_id, _default_session())
@@ -176,6 +207,9 @@ def record_session_start(load_id: str, now: datetime) -> None:
             sess["active_since"] = now.isoformat()
             sess["active_energy_wh"] = 0.0
             sess["last_accumulate_ts"] = now.isoformat()
+            sess["last_running_at"] = None
+            sess["first_running_at"] = None
+            sess["already_running"] = already_running
             _save(data)  # solo al EMPEZAR la sesion, no en cada ciclo que sigue activa
 
 
@@ -204,6 +238,27 @@ def accumulate_session_energy(load_id: str, power_w: float, now: datetime) -> No
         _save(data)
 
 
+def mark_running(load_id: str, now: datetime) -> None:
+    """El aparato esta consumiendo de verdad ahora mismo (ver
+    deferrable_exec.PROGRAM_PAUSE_SECONDS). Se guarda como mucho cada 30 s."""
+    with _lock:
+        data = _load()
+        sess = data["sessions"].get(load_id)
+        if not sess or sess.get("active_since") is None:
+            return
+        if not sess.get("first_running_at"):
+            # Primer consumo de verdad: el aparato puede ponerse en marcha horas
+            # despues de abrirse la ventana (ver deferrable_exec).
+            sess["first_running_at"] = now.isoformat() if not sess.get("last_running_at") else sess["active_since"]
+        last = sess.get("last_running_at")
+        if last is not None and (now - datetime.fromisoformat(last)).total_seconds() > NEW_PROGRAM_GAP_SECONDS:
+            sess["first_running_at"] = now.isoformat()   # ha empezado otro programa
+        if last is not None and 0 <= (now - datetime.fromisoformat(last)).total_seconds() < 30:
+            return
+        sess["last_running_at"] = now.isoformat()
+        _save(data)
+
+
 def end_session(load_id: str, now: datetime) -> float | None:
     """Cierra la sesion activa (si la habia) y devuelve la energia medida —
     None si no habia ninguna sesion en curso (nada que cerrar)."""
@@ -214,17 +269,32 @@ def end_session(load_id: str, now: datetime) -> float | None:
             return None
         energy = sess.get("active_energy_wh", 0.0)
         started = datetime.fromisoformat(sess["active_since"])
-        duration_min = max(0.0, (now - started).total_seconds() / 60)
+        # Lo que duro el programa: hasta su ultimo consumo, no hasta que se
+        # confirmo que habia acabado.
+        ended = now
+        if sess.get("last_running_at"):
+            ended = min(now, datetime.fromisoformat(sess["last_running_at"]))
+        first = sess.get("first_running_at")
+        began = max(started, datetime.fromisoformat(first)) if first else started
+        duration_min = max(0.0, (ended - began).total_seconds() / 60)
         sess["active_since"] = None
         sess["active_energy_wh"] = 0.0
         sess["no_surplus_streak"] = 0
         sess["no_surplus_since"] = None
         sess["last_accumulate_ts"] = None
+        worked = bool(sess.get("last_running_at"))
+        sess["last_running_at"] = None
+        sess["first_running_at"] = None
+        partial = bool(sess.pop("already_running", False))
+        total_min = max((now - started).total_seconds() / 60, 1e-6)
+        standby = not worked and energy / (total_min / 60) < STANDBY_W
         # `energy > 1` ignora sesiones vacias/ruido de sensor; el tope de
         # duracion ignora una ventana que nunca se cerro a tiempo -- ver
         # MAX_PLAUSIBLE_SESSION_MINUTES. Ambos deben cumplirse para que la
         # muestra sea real y merezca entrar en el historico.
-        if energy > 1 and duration_min <= MAX_PLAUSIBLE_SESSION_MINUTES:
+        # Ni una cogida a medias (faltaria el principio) ni una en que solo se midio
+        # el reposo (ventana sin nadie que pusiera el aparato).
+        if not partial and not standby and energy > 1 and duration_min <= MAX_PLAUSIBLE_SESSION_MINUTES:
             history_wh = sess.setdefault("history_wh", [])
             history_min = sess.setdefault("history_minutes", [])
             history_wh.append(round(energy))
@@ -233,6 +303,18 @@ def end_session(load_id: str, now: datetime) -> float | None:
             sess["history_minutes"] = history_min[-MAX_SESSIONS:]
         _save(data)
         return energy
+
+
+def set_off_pending(load_id: str, tries: int | None) -> None:
+    """Apagado sin confirmar (ver deferrable_exec.OFF_RETRY_SECONDS): cuantas
+    ordenes ha aceptado ya HA; None = nada pendiente. En disco: sobrevive a un reinicio."""
+    with _lock:
+        data = _load()
+        sess = data["sessions"].get(load_id)
+        if sess is None or sess.get("off_pending") == tries:
+            return
+        sess["off_pending"] = tries
+        _save(data)
 
 
 def get_estimated_energy_wh(load_id: str) -> float | None:

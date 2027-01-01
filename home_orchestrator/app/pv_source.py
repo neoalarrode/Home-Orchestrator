@@ -166,6 +166,25 @@ def _historical_actual_forecast(current_sensor: str, horizon_hours: int, days: i
     return ha_client.hourly_average_forecast_with_reliability(current_sensor, horizon_hours, days=days, default=0.0)
 
 
+def history_sensor(array: dict) -> str | None:
+    """Sensor de HA con el HISTORICO de generacion de este array. Un array
+    enchufado a una bateria EcoFlow no declara `current_sensor`: su historico es
+    el que publica este plugin. Sin esto su prevision nunca se corregia (dic:
+    ~2,5 kWh/dia previstos, 0,2-0,6 reales)."""
+    if array.get("current_sensor"):
+        return array["current_sensor"]
+    if array.get("ecoflow_battery_id") and array.get("ecoflow_pv_channels") and array.get("id"):
+        return f"sensor.battery_orchestrator_solar_{array['id']}"
+    return None
+
+
+def _official_missing(array: dict) -> bool:
+    """BUG REAL (28-dic, ensayo sin internet): tras un reinicio con la web caida la
+    prevision oficial salia a CERO y, como se coge la menor de las dos, el sol de los
+    dos dias siguientes desaparecia del plan aunque hubiera historico."""
+    return array.get("mode", "entity") == "forecast_solar_api" and array.get("id") not in _cache
+
+
 def get_array_forecast(array: dict, horizon_hours: int, refresh_seconds: int, now: datetime) -> list[float]:
     mode = array.get("mode", "entity")
     if mode == "forecast_solar_api":
@@ -185,11 +204,13 @@ def get_array_forecast(array: dict, horizon_hours: int, refresh_seconds: int, no
         entity_id = array.get("entity_id")
         official = ha_client.pv_forecast_from_entity(entity_id, horizon_hours) if entity_id else [0.0] * horizon_hours
 
-    current_sensor = array.get("current_sensor")
+    current_sensor = history_sensor(array)
     if current_sensor:
         historical = _historical_actual_forecast(current_sensor, horizon_hours)
         if historical is not None:
             historical_actual, reliable = historical
+            if _official_missing(array):
+                return [historical_actual[i] if reliable[i] else official[i] for i in range(horizon_hours)]
             # Se hace mas caso a la media real por hora (conoce mejor tu
             # ubicación que cualquier previsión genérica) EXCEPTO cuando la
             # previsión oficial es menor: eso suele indicar que se espera
