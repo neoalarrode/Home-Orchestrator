@@ -40,7 +40,7 @@ import urllib.request
 
 REPO = "neoalarrode/Home-Orchestrator"
 BRANCH = "main"
-SUBPATH = "home_orchestrator"            # prefijo de los ficheros de plugin dentro del repo
+SUBPATH = "home_orchestrator/app"        # donde vive el codigo de los plugins (ver plugin_downloader.py)
 ARCHIVE = "https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz"
 
 # Patrones que NO deben salir a un repo publico. Se escanean los ficheros del
